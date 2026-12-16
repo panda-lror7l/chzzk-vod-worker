@@ -1,0 +1,928 @@
+import bisect
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+CHZZK_API = "https://api.chzzk.naver.com"
+NAVER_PLAYBACK = "https://apis.naver.com/neonplayer/vodplay/v2/playback/{video_id}?key={in_key}"
+DISCORD_API = "https://discord.com/api/v10"
+GROQ_API = "https://api.groq.com/openai/v1"
+GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+KST = timezone(timedelta(hours=9))
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+CHUNK_SECONDS = 1200
+MAX_CHAT_PAGES = 1500
+CHAT_TIME_BUDGET = 900
+TRANSCRIBE_TIME_BUDGET = 2700
+
+STOPWORDS = set(
+    "그리고 그래서 하지만 근데 진짜 너무 엄청 완전 이거 저거 그거 여기 거기 우리 저희 아니다 맞다 한다 했다 있음 없음 하는 하고 해서 됩니다 입니다 사람 그냥 좀 더 안 못 잘 왜 뭐 뭔 누구 어디 언제 어떻게 이제 다시 아직 벌써 이미 막 딱 걍 그럼 그러면 아니야 아니지 그때 이번 저번 같아 같아요 같은 거의 정도 때문 부분 느낌 생각 때리는 듯 해요 합니다 이요 예요 이다 이에요 네요 군요 잖아 잖아요 그러니까 그러다 근데요 엥 와 헐 앗 아 오 어 음 흠 하하 하하하 ㅋㅋㅋ ㅋㅋㅋㅋ ㅎㅎㅎ".split()
+)
+EMOTE_ONLY = re.compile(r"^(?:[\{\}\:\w\s!\?\.\~\,]+|[\u3131-\u318eㅋㅎㅠㅜㅇㄷㅁㅅㅂ!\?\.\s]+)$")
+TOKEN_RE = re.compile(r"[가-힣]{2,}|[A-Za-z]{2,}")
+PARTICLES = ("에서는", "으로는", "하고", "이랑", "에서", "에게", "까지", "부터", "처럼", "보다", "은", "는", "이", "가", "을", "를", "의", "에", "도", "만", "와", "과", "로", "야", "아", "요", "님", "들의")
+
+
+class UserError(Exception):
+    pass
+
+
+class AudioError(Exception):
+    pass
+
+
+def env(name, default=""):
+    return str(os.environ.get(name) or default).strip()
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def mask(value):
+    if value:
+        print("::add-mask::" + value, flush=True)
+
+
+def http_request(url, method="GET", headers=None, data=None, timeout=60):
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.status, res.read(), dict(res.headers)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read() or b""
+        except Exception:
+            body = b""
+        return e.code, body, dict(e.headers or {})
+    except Exception:
+        return 0, b"", {}
+
+
+def parse_json(body):
+    try:
+        return json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def fmt_ts(seconds):
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def fmt_duration(seconds):
+    seconds = max(0, int(seconds or 0))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if h:
+        parts.append(f"{h}시간")
+    if m or h:
+        parts.append(f"{m}분")
+    parts.append(f"{s}초")
+    return " ".join(parts)
+
+
+def fetch_video_meta(video_no):
+    status = 0
+    for version in ("v3", "v2", "v1"):
+        status, body, _ = http_request(
+            f"{CHZZK_API}/service/{version}/videos/{video_no}",
+            headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/", "Accept": "application/json"},
+            timeout=30,
+        )
+        data = parse_json(body)
+        if status == 200 and isinstance(data, dict) and isinstance(data.get("content"), dict):
+            return data["content"]
+        if status == 404:
+            break
+    if status == 404:
+        raise UserError("치지직에서 이 다시보기를 찾지 못했어요. 주소의 영상 번호를 확인해 주세요.")
+    raise UserError("치지직 영상 정보를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+
+
+def fetch_chats(video_no, duration_sec):
+    started = time.monotonic()
+    cursor = 0
+    pages = 0
+    seen = set()
+    messages = []
+    while pages < MAX_CHAT_PAGES and (time.monotonic() - started) < CHAT_TIME_BUDGET:
+        url = f"{CHZZK_API}/service/v1/videos/{video_no}/chats?playerMessageTime={cursor}&previousVideoChatSize=50"
+        status, body, _ = http_request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/", "Accept": "application/json"},
+            timeout=30,
+        )
+        if status != 200:
+            if pages == 0:
+                return messages, False
+            break
+        data = parse_json(body) or {}
+        content = data.get("content") or {}
+        batch = (content.get("previousVideoChats") or []) + (content.get("videoChats") or [])
+        if not batch:
+            break
+        for raw in batch:
+            key = (raw.get("userIdHash"), raw.get("messageTime"), raw.get("playerMessageTime"), raw.get("content"))
+            if key in seen:
+                continue
+            seen.add(key)
+            msg = parse_chat(raw)
+            if msg:
+                messages.append(msg)
+        nxt = content.get("nextPlayerMessageTime")
+        pages += 1
+        if not isinstance(nxt, (int, float)) or nxt <= cursor:
+            break
+        if duration_sec and nxt >= duration_sec * 1000 + 60000:
+            break
+        cursor = int(nxt)
+        time.sleep(0.02)
+    messages.sort(key=lambda m: m[0])
+    complete = pages < MAX_CHAT_PAGES and (time.monotonic() - started) < CHAT_TIME_BUDGET
+    return messages, complete
+
+
+def parse_chat(raw):
+    t_ms = raw.get("playerMessageTime")
+    if not isinstance(t_ms, (int, float)) or t_ms < 0:
+        return None
+    text = str(raw.get("content") or "").strip()
+    if not text:
+        return None
+    profile = parse_json(str(raw.get("profile") or "").encode("utf-8")) or {}
+    extras = parse_json(str(raw.get("extras") or "").encode("utf-8")) or {}
+    role = str(profile.get("userRoleCode") or "")
+    nick = str(profile.get("nickname") or "")
+    pay = extras.get("payAmount")
+    if not isinstance(pay, (int, float)) or pay <= 0:
+        pay = 0
+    return (t_ms / 1000.0, text, role, nick, int(pay))
+
+
+def stem_word(w):
+    w = w.lower()
+    if len(w) >= 4:
+        for p in PARTICLES:
+            if w.endswith(p) and len(w) - len(p) >= 2:
+                return w[: -len(p)]
+    return w
+
+
+def top_words(texts, limit=30, min_count=2):
+    counts = Counter()
+    for text in texts:
+        for tok in TOKEN_RE.findall(text):
+            w = stem_word(tok)
+            if len(w) < 2 or w in STOPWORDS:
+                continue
+            counts[w] += 1
+    return [(w, c) for w, c in counts.most_common(limit) if c >= min_count]
+
+
+def nice_sample(text):
+    t = " ".join(str(text).split())
+    if len(t) < 2 or len(t) > 90:
+        return ""
+    if t.startswith("{:") and t.endswith("}"):
+        return ""
+    if EMOTE_ONLY.match(t) and len(t) < 14:
+        return ""
+    return t
+
+
+def analyze_chats(messages, duration_sec):
+    total = len(messages)
+    info = {
+        "total": total,
+        "unique": len({m[3] for m in messages if m[3]}),
+        "laugh": sum(1 for m in messages if re.search(r"ㅋ{2,}", m[1])),
+        "haha": sum(1 for m in messages if re.search(r"ㅎ{2,}", m[1])),
+        "cry": sum(1 for m in messages if re.search(r"[ㅠㅜ]{2,}", m[1])),
+        "top_words": top_words([m[1] for m in messages], 30, 2),
+        "peaks": [],
+        "donations": [],
+        "owner_chats": [],
+    }
+    if not messages:
+        return info
+
+    times = [m[0] for m in messages]
+    dur = duration_sec or (max(times) + 120)
+    step = 10
+    nb = int(dur // step) + 3
+    buckets = [0] * nb
+    for t in times:
+        i = int(t // step)
+        if 0 <= i < nb:
+            buckets[i] += 1
+    w = 12  # 2 minutes
+    window_sums = []
+    cur = sum(buckets[:w])
+    for i in range(0, max(1, nb - w)):
+        if i > 0:
+            cur += buckets[i + w - 1] - buckets[i - 1]
+        window_sums.append((cur, i * step))
+    window_sums.sort(key=lambda x: (-x[0], x[1]))
+    chosen = []
+    for count, start in window_sums:
+        if count < 3 and chosen:
+            break
+        if any(abs(start - c[1]) < 300 for c in chosen):
+            continue
+        chosen.append((count, start))
+        if len(chosen) >= 8:
+            break
+    chosen.sort(key=lambda x: x[1])
+
+    for count, start in chosen:
+        end = min(start + 120, dur)
+        lo = bisect.bisect_left(times, start)
+        hi = bisect.bisect_right(times, end)
+        window_msgs = messages[lo:hi]
+        samples = []
+        seen_samples = set()
+        for m in window_msgs:
+            s = nice_sample(m[1])
+            if not s or s.lower() in seen_samples:
+                continue
+            seen_samples.add(s.lower())
+            samples.append(s)
+            if len(samples) >= 10:
+                break
+        words = top_words([m[1] for m in window_msgs], 8, 2)
+        info["peaks"].append(
+            {"start": start, "end": end, "count": count, "samples": samples, "words": words}
+        )
+
+    donations = [(m[4], m[0], m[3], m[1]) for m in messages if m[4] > 0]
+    donations.sort(key=lambda d: (-d[0], d[1]))
+    info["donation_total"] = sum(d[0] for d in donations)
+    info["donation_count"] = len(donations)
+    info["donations"] = [
+        {"amount": d[0], "t": d[1], "nick": d[2], "text": " ".join(d[3].split())[:80]} for d in donations[:8]
+    ]
+
+    owner = [m for m in messages if ("owner" in m[2].lower() or "manager" in m[2].lower() or "streamer" in m[2].lower())]
+    info["owner_count"] = len(owner)
+    info["owner_chats"] = [{"t": m[0], "text": " ".join(m[1].split())[:200]} for m in owner[:60]]
+    return info
+
+
+def chat_digest(chat, duration_sec):
+    lines = []
+    if not chat["total"]:
+        return "채팅 기록을 불러오지 못했어요. 채팅 데이터 없음."
+    lines.append(f"- 전체 채팅: {chat['total']:,}개 · 참여 시청자(닉네임 기준): 약 {chat['unique']:,}명")
+    lines.append(f"- 웃음/울음 반응: ㅋㅋ {chat['laugh']:,}건 · ㅎㅎ {chat['haha']:,}건 · ㅠㅠ {chat['cry']:,}건")
+    if chat["top_words"]:
+        lines.append("- 자주 나온 단어: " + ", ".join(f"{w}({c})" for w, c in chat["top_words"]))
+    if chat["donations"]:
+        lines.append(f"- 후원: {chat['donation_count']}건 · 합계 {chat['donation_total']:,}")
+        for d in chat["donations"]:
+            lines.append(f"  · [{fmt_ts(d['t'])}] {d['amount']:,} — {d['nick']}: {d['text']}")
+    if chat["owner_chats"]:
+        lines.append(f"- 스트리머/매니저 채팅 ({chat['owner_count']}건 중 {len(chat['owner_chats'])}건):")
+        for c in chat["owner_chats"]:
+            lines.append(f"  [{fmt_ts(c['t'])}] {c['text']}")
+    if chat["peaks"]:
+        lines.append("- 채팅 화력 피크 (2분 구간, 많은 순):")
+        ordered = sorted(chat["peaks"], key=lambda p: -p["count"])
+        for p in ordered:
+            words = ", ".join(f"{w}({c})" for w, c in p["words"][:5])
+            sample = " / ".join(f"\"{s}\"" for s in p["samples"][:6])
+            lines.append(
+                f"  · {fmt_ts(p['start'])}~{fmt_ts(p['end'])} — {p['count']}개"
+                + (f" | 키워드: {words}" if words else "")
+                + (f" | 채팅: {sample}" if sample else "")
+            )
+    lines.append(f"- 영상 길이: {fmt_duration(duration_sec)}")
+    return "\n".join(lines)
+
+
+def fetch_playback(meta):
+    video_id = meta.get("videoId")
+    in_key = meta.get("inKey")
+    if not video_id or not in_key:
+        raise AudioError("재생 정보가 없어요")
+    url = NAVER_PLAYBACK.format(video_id=video_id, in_key=in_key)
+    status, body, _ = http_request(
+        url, headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"}, timeout=30
+    )
+    if status != 200:
+        raise AudioError("재생 정보를 불러오지 못했어요")
+    data = parse_json(body)
+    if not isinstance(data, dict):
+        raise AudioError("재생 정보 형식이 달라요")
+    return data
+
+
+def pick_hls(playback):
+    candidates = []
+    periods = playback.get("period") or []
+    for period in periods:
+        for adaptation in period.get("adaptationSet") or []:
+            mime = str(adaptation.get("mimeType") or "")
+            for rep in adaptation.get("representation") or []:
+                attrs = rep.get("otherAttributes") or {}
+                m3u = attrs.get("m3u")
+                if not m3u:
+                    continue
+                quality = ""
+                for item in rep.get("any") or []:
+                    if isinstance(item, dict) and item.get("kind") == "qualityId":
+                        quality = str(item.get("value") or "")
+                m = re.match(r"(\d+)P", quality)
+                height = int(m.group(1)) if m else int(rep.get("width") or 9999)
+                priority = 0 if mime == "video/mp2t" else 1
+                candidates.append((priority, height, m3u))
+    if not candidates:
+        raise AudioError("재생 스트림을 찾지 못했어요")
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    return candidates[0][2]
+
+
+def rewrite_playlist(url, dest_path):
+    status, body, _ = http_request(
+        url, headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"}, timeout=30
+    )
+    if status != 200:
+        raise AudioError("재생 목록을 불러오지 못했어요")
+    text = body.decode("utf-8", "replace")
+    base = url.split("?", 1)[0]
+    query = url.split("?", 1)[1] if "?" in url else ""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            if 'URI="' in s:
+
+                def repl(match):
+                    full = urllib.parse.urljoin(base, match.group(1))
+                    if query and "?" not in full:
+                        full += "?" + query
+                    return 'URI="' + full + '"'
+
+                s = re.sub(r'URI="([^"]+)"', repl, s)
+            out.append(s)
+        else:
+            full = urllib.parse.urljoin(base, s)
+            if query and "?" not in full:
+                full += "?" + query
+            out.append(full)
+    with open(dest_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def extract_audio(meta, workdir, max_seconds):
+    playback = fetch_playback(meta)
+    hls_url = pick_hls(playback)
+    playlist_path = os.path.join(workdir, "audio.m3u8")
+    rewrite_playlist(hls_url, playlist_path)
+    pattern = os.path.join(workdir, "chunk_%03d.mp3")
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,http,https,tcp,tls,crypto",
+        "-i",
+        playlist_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "32k",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(CHUNK_SECONDS),
+        "-reset_timestamps",
+        "1",
+        "-y",
+        pattern,
+    ]
+    if max_seconds and max_seconds > 0:
+        cmd[cmd.index("-vn"):cmd.index("-vn")] = ["-t", str(int(max_seconds))]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=max(600, int(max_seconds * 1.5)))
+    except subprocess.TimeoutExpired:
+        raise AudioError("음성 추출 시간이 너무 오래 걸려요")
+    except FileNotFoundError:
+        raise AudioError("ffmpeg 이 없어요")
+    chunks = sorted(
+        os.path.join(workdir, name)
+        for name in os.listdir(workdir)
+        if name.startswith("chunk_") and name.endswith(".mp3")
+    )
+    chunks = [c for c in chunks if os.path.getsize(c) > 1000]
+    if not chunks and proc.returncode != 0:
+        raise AudioError("음성 스트림을 내려받지 못했어요")
+    if not chunks:
+        raise AudioError("음성이 비어 있어요")
+    return chunks
+
+
+def encode_multipart(fields, files):
+    boundary = "----" + uuid.uuid4().hex
+    parts = []
+    for name, value in fields:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+        )
+    for name, filename, content_type, data in files:
+        header = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+        parts.append(header + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), "multipart/form-data; boundary=" + boundary
+
+
+def whisper_chunk(path, model, api_key):
+    with open(path, "rb") as f:
+        data = f.read()
+    fields = [
+        ("model", model),
+        ("language", "ko"),
+        ("response_format", "verbose_json"),
+        ("temperature", "0"),
+        ("timestamp_granularities[]", "segment"),
+    ]
+    body, ctype = encode_multipart(fields, [("file", "audio.mp3", "audio/mpeg", data)])
+    status, resp, _ = http_request(
+        f"{GROQ_API}/audio/transcriptions",
+        method="POST",
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": ctype, "User-Agent": USER_AGENT, "Accept": "application/json"},
+        data=body,
+        timeout=600,
+    )
+    if status != 200:
+        return status, None
+    return status, parse_json(resp)
+
+
+def transcribe_chunks(chunks, api_key, chunk_seconds):
+    transcript_lines = []
+    covered = 0
+    reason = ""
+    started = time.monotonic()
+    models = ["whisper-large-v3-turbo", "whisper-large-v3"]
+    for index, path in enumerate(chunks):
+        if time.monotonic() - started > TRANSCRIBE_TIME_BUDGET:
+            reason = "time_budget"
+            break
+        offset = index * chunk_seconds
+        used = None
+        result = None
+        for model in models:
+            for attempt in range(3):
+                status, data = whisper_chunk(path, model, api_key)
+                if status == 200 and isinstance(data, dict):
+                    used = model
+                    result = data
+                    break
+                if status == 429:
+                    time.sleep(4 + attempt * 6)
+                    continue
+                if status in (500, 502, 503):
+                    time.sleep(3)
+                    continue
+                break
+            if result is not None:
+                break
+            if status == 403 or status == 401:
+                reason = "auth"
+                break
+        if result is None:
+            if not reason:
+                reason = "rate_limit" if status == 429 else f"http_{status}"
+            break
+        text = str(result.get("text") or "").strip()
+        segments = result.get("segments")
+        if isinstance(segments, list) and segments:
+            for seg in segments:
+                seg_text = str(seg.get("text") or "").strip()
+                if not seg_text:
+                    continue
+                start = offset + float(seg.get("start") or 0)
+                transcript_lines.append(f"[{fmt_ts(start)}] {seg_text}")
+        elif text:
+            transcript_lines.append(f"[{fmt_ts(offset)}] {text}")
+        chunk_len = None
+        if isinstance(segments, list) and segments:
+            try:
+                chunk_len = float(segments[-1].get("end") or 0)
+            except Exception:
+                chunk_len = None
+        covered += int(chunk_len) if chunk_len else chunk_seconds
+        log(f"transcribe chunk {index + 1}/{len(chunks)} ok")
+    return "\n".join(transcript_lines), covered, reason
+
+
+def extract_gemini_text(data):
+    try:
+        candidates = data.get("candidates") or []
+        for cand in candidates:
+            content = cand.get("content") or {}
+            for part in content.get("parts") or []:
+                if part.get("thought"):
+                    continue
+                text = part.get("text")
+                if text:
+                    return str(text).strip()
+    except Exception:
+        return ""
+    return ""
+
+
+def gemini_generate(prompt, api_key):
+    models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 8192},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    for model in models:
+        url = GEMINI_API.format(model=model, key=urllib.parse.quote(api_key))
+        for attempt in range(2):
+            status, resp, _ = http_request(
+                url, method="POST", headers={"Content-Type": "application/json", "User-Agent": USER_AGENT}, data=body, timeout=300
+            )
+            if status == 200:
+                data = parse_json(resp) or {}
+                text = extract_gemini_text(data)
+                cand = (data.get("candidates") or [{}])[0]
+                usage = data.get("usageMetadata") or {}
+                log(f"gemini {model}: finish={cand.get('finishReason')} len={len(text)} out_tokens={usage.get('candidatesTokenCount')} thoughts={usage.get('thoughtsTokenCount')}")
+                if len(text) >= 120:
+                    return text, model
+                break
+            log(f"gemini {model} http {status}")
+            if status in (429, 500, 502, 503):
+                time.sleep(5)
+                continue
+            break
+    return "", ""
+
+
+def groq_generate(prompt, api_key):
+    models = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]
+    for model in models:
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "너는 치지직 다시보기 방송을 정리해 주는 편집자야. 한국어로 답해."},
+                {"role": "user", "content": prompt[:60000]},
+            ],
+            "temperature": 0.35,
+            "max_tokens": 4096,
+        }
+        status, resp, _ = http_request(
+            f"{GROQ_API}/chat/completions",
+            method="POST",
+            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json", "User-Agent": USER_AGENT},
+            data=json.dumps(payload).encode("utf-8"),
+            timeout=180,
+        )
+        if status == 200:
+            data = parse_json(resp) or {}
+            try:
+                text = data["choices"][0]["message"]["content"].strip()
+            except Exception:
+                text = ""
+            if text:
+                return text, model
+        if status in (401, 403):
+            break
+    return "", ""
+
+
+def build_prompt(meta, chat_text, transcript, mode, transcript_note):
+    title = meta.get("videoTitle") or ""
+    channel = (meta.get("channel") or {}).get("channelName") or ""
+    duration = int(meta.get("duration") or 0)
+    tags = ", ".join(meta.get("tags") or [])
+    category = meta.get("videoCategoryValue") or meta.get("videoCategory") or ""
+    lines = [
+        "아래 자료는 치지직 다시보기 한 편의 정보, 채팅 기록 분석, 음성 전사 대본이야.",
+        "이 자료만 근거로 방송을 자세히 정리해 줘.",
+        "",
+        "[영상 정보]",
+        f"- 제목: {title}",
+        f"- 채널: {channel}",
+        f"- 길이: {fmt_duration(duration)}",
+        f"- 방송일: {meta.get('publishDate') or ''}",
+        f"- 조회수: {meta.get('readCount') or 0}",
+        f"- 카테고리: {category}",
+        f"- 태그: {tags}",
+        f"- 정리 모드: {mode}",
+        "",
+        "[채팅 분석 내용]",
+        chat_text,
+        "",
+        "[음성 전사 대본]",
+    ]
+    if transcript:
+        lines.append(transcript_note)
+        lines.append(transcript[:800000])
+    else:
+        lines.append("음성 전사 없음 (채팅만으로 정리)")
+    lines += [
+        "",
+        "[작성 규칙]",
+        "- 반드시 위 자료에 나온 내용만 써. 확인할 수 없는 내용은 추측하지 말고 '확인되지 않음'이라고 적어.",
+        "- 한국어로, 너무 딱딱하지 않게 빠르게 읽히도록 써.",
+        "- 표는 쓰지 말고 불릿과 번호 목록만 써. 코드블록(```)은 쓰지 마.",
+        "- 시간은 영상 기준 `HH:MM:SS` 형식으로 적어.",
+        "- 등장인물 이름, 게임 이름, 노래 제목, 에피소드, 웃긴 장면을 최대한 구체적으로 담아.",
+        "- 노래나 게임 제목은 확실하지 않으면 '제목 불명'이라고 적어.",
+        "- 분량은 영상 길이에 맞게: 짧은 영상은 1,200자 이상, 긴 영상은 3,000~5,000자.",
+        "- 아래 제목과 순서를 그대로 지켜.",
+        "",
+        "## 📌 한 줄 요약",
+        "...",
+        "",
+        "## 🎬 방송 전체 흐름",
+        "...",
+        "",
+        "## ⏱️ 시간대별 타임라인",
+        "- `00:00:00` ...",
+        "",
+        "## 🔥 하이라이트 · 웃음 포인트",
+        "- `00:00:00` ...",
+        "",
+        "## 🎤 부른 노래 · 게임 · 콘텐츠",
+        "- ...",
+        "",
+        "## 💬 채팅 분위기 · 후원",
+        "- ...",
+    ]
+    return "\n".join(lines)
+
+
+def fallback_summary(meta, chat):
+    channel = (meta.get("channel") or {}).get("channelName") or ""
+    lines = [
+        "## 📌 한 줄 요약",
+        f"{meta.get('videoTitle') or '치지직 다시보기'} — {channel}",
+        "",
+        "## 🎬 방송 정보",
+        f"- 채널: {channel}",
+        f"- 길이: {fmt_duration(int(meta.get('duration') or 0))}",
+        f"- 방송일: {meta.get('publishDate') or ''}",
+        "",
+        "## 💬 채팅 분석",
+        f"- 전체 채팅: {chat['total']:,}개 · 참여 시청자 약 {chat['unique']:,}명",
+    ]
+    if chat["top_words"]:
+        lines.append("- 자주 나온 단어: " + ", ".join(f"{w}({c})" for w, c in chat["top_words"][:20]))
+    if chat["peaks"]:
+        lines.append("- 채팅 화력 피크:")
+        for p in sorted(chat["peaks"], key=lambda x: -x["count"])[:6]:
+            lines.append(f"  · `{fmt_ts(p['start'])}`~`{fmt_ts(p['end'])}` — {p['count']}개")
+    for line in lines:
+        pass
+    return "\n".join(lines) + "\n\n> AI 요약 호출이 실패해서 채팅 통계만으로 정리했어요."
+
+
+def split_chunks(text, limit=3900):
+    chunks = []
+    cur = []
+    for raw_line in text.replace("\r\n", "\n").split("\n"):
+        line = raw_line.rstrip()
+        while len(line) > limit:
+            if cur:
+                chunks.append("\n".join(cur).strip())
+                cur = []
+            chunks.append(line[:limit].strip())
+            line = line[limit:]
+        candidate = "\n".join(cur + [line])
+        if len(candidate) > limit and cur:
+            chunks.append("\n".join(cur).strip())
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        chunks.append("\n".join(cur).strip())
+    return [c for c in chunks if c]
+
+
+def discord_post(token, channel_id, payload):
+    status, body, _ = http_request(
+        f"{DISCORD_API}/channels/{channel_id}/messages",
+        method="POST",
+        headers={"Authorization": "Bot " + token, "Content-Type": "application/json", "User-Agent": USER_AGENT},
+        data=json.dumps(payload).encode("utf-8"),
+        timeout=30,
+    )
+    return status, parse_json(body) or {}
+
+
+def send_summary(token, channel_id, meta, summary, requester, transcript_label, notice):
+    chunks = split_chunks(summary, 3900)
+    if notice:
+        chunks[0] = f"> ⚠️ {notice}\n\n{chunks[0]}"
+    title = ("🎬 " + str(meta.get("videoTitle") or "치지직 다시보기")).strip()[:250]
+    url = f"https://chzzk.naver.com/video/{meta.get('videoNo')}"
+    channel = meta.get("channel") or {}
+    channel_name = str(channel.get("channelName") or "")[:200]
+    footer_parts = ["치지직 다시보기 정리"]
+    if channel_name:
+        footer_parts.append(channel_name)
+    footer_parts.append(transcript_label)
+    if requester:
+        footer_parts.append("요청 " + requester)
+    footer_text = " · ".join(footer_parts)[:2000]
+    sent = 0
+    for i, chunk in enumerate(chunks[:10]):
+        embed = {"description": chunk, "color": 0x00C73C, "footer": {"text": footer_text}}
+        if i == 0:
+            embed["title"] = title
+            embed["url"] = url
+            thumb = meta.get("thumbnailImageUrl")
+            if thumb:
+                embed["thumbnail"] = {"url": thumb}
+            if channel_name:
+                author = {"name": channel_name}
+                icon = channel.get("channelImageUrl")
+                if icon:
+                    author["icon_url"] = icon
+                embed["author"] = author
+            embed["timestamp"] = datetime.now(timezone.utc).isoformat()
+        else:
+            embed["title"] = (title + f" ({i + 1}/{min(len(chunks), 10)})")[:250]
+            embed["url"] = url
+        payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
+        status, _ = discord_post(token, channel_id, payload)
+        if status not in (200, 201):
+            log(f"discord post failed: http {status}")
+            return False
+        sent += 1
+        time.sleep(0.3)
+    return sent > 0
+
+
+def send_error(token, channel_id, text, video_no=None):
+    embed = {"title": "❌ 다시보기 정리 실패", "description": str(text)[:4000], "color": 0xD9534F}
+    if video_no:
+        embed["url"] = f"https://chzzk.naver.com/video/{video_no}"
+    status, _ = discord_post(token, channel_id, {"embeds": [embed], "allowed_mentions": {"parse": []}})
+    return status in (200, 201)
+
+
+def main():
+    video_no = env("VIDEO_NO")
+    channel_id = env("DISCORD_CHANNEL_ID")
+    requester = env("REQUESTER_TAG")[:60]
+    mode = env("MODE", "auto")
+    if mode not in ("auto", "chat_only"):
+        mode = "auto"
+    discord_token = env("DISCORD_BOT_TOKEN")
+    groq_key = env("GROQ_API_KEY")
+    gemini_key = env("GEMINI_API_KEY")
+    max_audio_seconds = int(env("MAX_AUDIO_SECONDS", "28800") or "28800")
+    dry_run = env("DRY_RUN") == "1"
+    mask(channel_id)
+    mask(requester)
+
+    if not re.fullmatch(r"\d{1,12}", video_no):
+        log("invalid video_no")
+        return 2
+    if not channel_id or not re.fullmatch(r"\d{1,25}", channel_id):
+        log("invalid discord channel id")
+        return 2
+    if not discord_token and not dry_run:
+        log("missing discord token")
+        return 2
+
+    meta = None
+    try:
+        meta = fetch_video_meta(video_no)
+        duration_sec = int(meta.get("duration") or 0)
+        title = str(meta.get("videoTitle") or "")[:80]
+        log(f"meta ok: duration={duration_sec}s")
+
+        messages, chats_complete = [], False
+        try:
+            messages, chats_complete = fetch_chats(video_no, duration_sec)
+        except Exception:
+            messages, chats_complete = [], False
+        chat = analyze_chats(messages, duration_sec)
+        log(f"chats: {chat['total']} messages, complete={chats_complete}")
+        chat_text = chat_digest(chat, duration_sec)
+        if not chats_complete:
+            chat_text += "\n(채팅 수집이 일부만 됐거나 끝까지 못 읽었어요.)"
+
+        transcript = ""
+        transcript_label = "채팅만"
+        notice = ""
+        covered = 0
+        reason = ""
+        if mode == "auto" and groq_key:
+            try:
+                with tempfile.TemporaryDirectory(prefix="vod_") as workdir:
+                    log("audio: extracting")
+                    chunks = extract_audio(meta, workdir, max_audio_seconds)
+                    log(f"audio: {len(chunks)} chunk(s)")
+                    transcript, covered, reason = transcribe_chunks(chunks, groq_key, CHUNK_SECONDS)
+            except AudioError:
+                transcript = ""
+                reason = "audio"
+            except Exception:
+                transcript = ""
+                reason = "audio"
+            log(f"transcribe: lines={len(transcript.splitlines())} covered={covered}s reason={reason or 'ok'}")
+        elif mode == "auto" and not groq_key:
+            reason = "no_key"
+
+        if mode == "chat_only":
+            transcript_label = "채팅만 (빠른 정리)"
+        elif transcript:
+            total_for_label = duration_sec or covered
+            if covered and total_for_label and covered < total_for_label * 0.9:
+                transcript_label = f"음성 전사 {fmt_ts(covered)}분량 + 채팅"
+                notice = "음성 전사가 방송 앞부분 일부만 되어 있어요. 나머지는 채팅 기록으로 정리했어요."
+            else:
+                transcript_label = "음성 전사 + 채팅"
+        else:
+            transcript_label = "채팅만"
+            if mode == "auto":
+                if reason == "rate_limit":
+                    notice = "음성 전사 한도에 걸려서 채팅 기록만으로 정리했어요."
+                elif reason == "no_key":
+                    pass
+                else:
+                    notice = "음성 전사를 불러오지 못해서 채팅 기록만으로 정리했어요."
+
+        transcript_note = (
+            f"전사 범위: 약 {fmt_ts(covered)}까지" if transcript and covered else ""
+        )
+        prompt = build_prompt(meta, chat_text, transcript, mode, transcript_note)
+        summary = ""
+        model_used = ""
+        if gemini_key:
+            summary, model_used = gemini_generate(prompt, gemini_key)
+        if not summary and groq_key:
+            summary, model_used = groq_generate(prompt, groq_key)
+        if not summary:
+            summary = fallback_summary(meta, chat)
+            model_used = "fallback"
+        log(f"summary: model={model_used or 'none'} length={len(summary)}")
+
+        header = f"{title}\n" if title else ""
+        summary = re.sub(r"^```[a-zA-Z]*\n", "", summary).rstrip()
+        if summary.endswith("```"):
+            summary = summary[:-3].rstrip()
+
+        if dry_run:
+            out_path = env("SUMMARY_FILE")
+            if out_path:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(summary)
+                log("dry run: summary written")
+            return 0
+
+        ok = send_summary(discord_token, channel_id, meta, summary, requester, transcript_label, notice)
+        if not ok:
+            log("discord send failed")
+            return 1
+        log("done")
+        return 0
+    except UserError as e:
+        if not dry_run:
+            send_error(discord_token, channel_id, str(e), video_no)
+        log("failed: user error")
+        return 1
+    except Exception as e:
+        if not dry_run:
+            send_error(discord_token, channel_id, "정리 중 예상치 못한 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.", video_no)
+        log("failed: " + type(e).__name__)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
