@@ -1,4 +1,5 @@
 import bisect
+import concurrent.futures
 import json
 import os
 import re
@@ -115,27 +116,23 @@ def fetch_video_meta(video_no):
     raise UserError("치지직 영상 정보를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.")
 
 
-def fetch_chats(video_no, duration_sec):
-    started = time.monotonic()
-    cursor = 0
+def _fetch_chat_range(video_no, start_ms, end_ms, deadline, duration_sec):
+    cursor = int(start_ms)
     pages = 0
+    out = []
     seen = set()
-    messages = []
-    while pages < MAX_CHAT_PAGES and (time.monotonic() - started) < CHAT_TIME_BUDGET:
+    done = False
+    headers = {"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/", "Accept": "application/json"}
+    while pages < MAX_CHAT_PAGES and time.monotonic() < deadline:
         url = f"{CHZZK_API}/service/v1/videos/{video_no}/chats?playerMessageTime={cursor}&previousVideoChatSize=50"
-        status, body, _ = http_request(
-            url,
-            headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/", "Accept": "application/json"},
-            timeout=30,
-        )
+        status, body, _ = http_request(url, headers=headers, timeout=30)
         if status != 200:
-            if pages == 0:
-                return messages, False
             break
         data = parse_json(body) or {}
         content = data.get("content") or {}
         batch = (content.get("previousVideoChats") or []) + (content.get("videoChats") or [])
         if not batch:
+            done = True
             break
         for raw in batch:
             key = (raw.get("userIdHash"), raw.get("messageTime"), raw.get("playerMessageTime"), raw.get("content"))
@@ -143,18 +140,62 @@ def fetch_chats(video_no, duration_sec):
                 continue
             seen.add(key)
             msg = parse_chat(raw)
-            if msg:
-                messages.append(msg)
+            if not msg:
+                continue
+            t_ms = msg[0] * 1000.0
+            if t_ms < start_ms:
+                continue
+            if end_ms is not None and t_ms >= end_ms:
+                continue
+            out.append(msg)
         nxt = content.get("nextPlayerMessageTime")
         pages += 1
         if not isinstance(nxt, (int, float)) or nxt <= cursor:
+            done = True
             break
         if duration_sec and nxt >= duration_sec * 1000 + 60000:
+            done = True
+            break
+        if end_ms is not None and nxt >= end_ms:
+            done = True
             break
         cursor = int(nxt)
         time.sleep(0.02)
+    return out, done
+
+
+def fetch_chats(video_no, duration_sec):
+    deadline = time.monotonic() + CHAT_TIME_BUDGET
+    total_ms = int(duration_sec * 1000) if duration_sec else 0
+    if total_ms >= 3600 * 1000:
+        workers = 6
+    elif total_ms >= 600 * 1000:
+        workers = 4
+    else:
+        workers = 1
+    if workers == 1 or total_ms <= 0:
+        results = [_fetch_chat_range(video_no, 0, None, deadline, duration_sec)]
+    else:
+        bounds = [int(total_ms * i / workers) for i in range(workers)]
+        bounds.append(total_ms + 120000)
+        ranges = [(bounds[i], bounds[i + 1]) for i in range(workers)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(
+                pool.map(lambda rg: _fetch_chat_range(video_no, rg[0], rg[1], deadline, duration_sec), ranges)
+            )
+    messages = []
+    seen = set()
+    complete = True
+    for out, done in results:
+        if not done:
+            complete = False
+        for msg in out:
+            key = (round(msg[0], 3), msg[1], msg[3])
+            if key in seen:
+                continue
+            seen.add(key)
+            messages.append(msg)
     messages.sort(key=lambda m: m[0])
-    complete = pages < MAX_CHAT_PAGES and (time.monotonic() - started) < CHAT_TIME_BUDGET
     return messages, complete
 
 
