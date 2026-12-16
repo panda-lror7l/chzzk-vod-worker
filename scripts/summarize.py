@@ -759,14 +759,42 @@ def split_chunks(text, limit=3900):
 
 
 def discord_post(token, channel_id, payload):
-    status, body, _ = http_request(
+    body = json.dumps(payload).encode("utf-8")
+    cmd = [
+        "curl",
+        "-sS",
+        "-m",
+        "30",
+        "-X",
+        "POST",
+        "-w",
+        "\n%{http_code}",
+        "-H",
+        "Authorization: Bot " + token,
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
         f"{DISCORD_API}/channels/{channel_id}/messages",
-        method="POST",
-        headers={"Authorization": "Bot " + token, "Content-Type": "application/json", "User-Agent": USER_AGENT},
-        data=json.dumps(payload).encode("utf-8"),
-        timeout=30,
-    )
-    return status, parse_json(body) or {}
+    ]
+    try:
+        proc = subprocess.run(cmd, input=body, capture_output=True, timeout=45)
+    except Exception:
+        return 0, {}
+    out = proc.stdout.decode("utf-8", "replace")
+    parts = out.rsplit("\n", 1)
+    status = 0
+    if len(parts) == 2:
+        try:
+            status = int(parts[1].strip())
+        except Exception:
+            status = 0
+        data = parse_json(parts[0].encode("utf-8")) or {}
+    else:
+        data = parse_json(out.encode("utf-8")) or {}
+    if not isinstance(data, dict):
+        data = {}
+    return status, data
 
 
 def send_summary(token, channel_id, meta, summary, requester, transcript_label, notice):
