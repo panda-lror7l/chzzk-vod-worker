@@ -1,0 +1,55 @@
+name: summarize
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_no:
+        description: "치지직 영상 번호"
+        required: true
+        type: string
+      discord_channel_id:
+        description: "결과를 보낼 디스코드 채널"
+        required: true
+        type: string
+      requester_tag:
+        description: "요청자 표시"
+        required: false
+        type: string
+        default: ""
+      mode:
+        description: "정리 방식"
+        required: false
+        type: choice
+        options:
+          - auto
+          - chat_only
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: summarize-${{ inputs.discord_channel_id }}
+  cancel-in-progress: false
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Summarize
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          VIDEO_NO: ${{ inputs.video_no }}
+          DISCORD_CHANNEL_ID: ${{ inputs.discord_channel_id }}
+          REQUESTER_TAG: ${{ inputs.requester_tag }}
+          MODE: ${{ inputs.mode }}
+        run: python3 scripts/summarize.py
