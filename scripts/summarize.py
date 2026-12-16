@@ -332,7 +332,7 @@ def fetch_playback(meta):
     return data
 
 
-def pick_hls(playback):
+def pick_sources(playback):
     candidates = []
     periods = playback.get("period") or []
     for period in periods:
@@ -341,20 +341,29 @@ def pick_hls(playback):
             for rep in adaptation.get("representation") or []:
                 attrs = rep.get("otherAttributes") or {}
                 m3u = attrs.get("m3u")
-                if not m3u:
-                    continue
+                base = (rep.get("baseURL") or [{}])[0].get("value")
                 quality = ""
                 for item in rep.get("any") or []:
                     if isinstance(item, dict) and item.get("kind") == "qualityId":
                         quality = str(item.get("value") or "")
                 m = re.match(r"(\d+)P", quality)
                 height = int(m.group(1)) if m else int(rep.get("width") or 9999)
-                priority = 0 if mime == "video/mp2t" else 1
-                candidates.append((priority, height, m3u))
-    if not candidates:
-        raise AudioError("재생 스트림을 찾지 못했어요")
+                if mime == "video/mp4" and base:
+                    candidates.append((0, height, "mp4", base))
+                elif mime == "video/mp2t" and m3u:
+                    candidates.append((1, height, "hls", m3u))
+                elif m3u:
+                    candidates.append((2, height, "hls", m3u))
     candidates.sort(key=lambda c: (c[0], c[1]))
-    return candidates[0][2]
+    seen = set()
+    out = []
+    for priority, height, kind, url in candidates:
+        key = (kind, url)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((kind, url))
+    return out
 
 
 def rewrite_playlist(url, dest_path):
@@ -393,56 +402,74 @@ def rewrite_playlist(url, dest_path):
 
 def extract_audio(meta, workdir, max_seconds):
     playback = fetch_playback(meta)
-    hls_url = pick_hls(playback)
-    playlist_path = os.path.join(workdir, "audio.m3u8")
-    rewrite_playlist(hls_url, playlist_path)
+    sources = pick_sources(playback)
+    if not sources:
+        raise AudioError("재생 스트림을 찾지 못했어요")
     pattern = os.path.join(workdir, "chunk_%03d.mp3")
-    cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-protocol_whitelist",
-        "file,http,https,tcp,tls,crypto",
-        "-i",
-        playlist_path,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "32k",
-        "-f",
-        "segment",
-        "-segment_time",
-        str(CHUNK_SECONDS),
-        "-reset_timestamps",
-        "1",
-        "-y",
-        pattern,
-    ]
-    if max_seconds and max_seconds > 0:
-        cmd[cmd.index("-vn"):cmd.index("-vn")] = ["-t", str(int(max_seconds))]
-    try:
-        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=max(600, int(max_seconds * 1.5)))
-    except subprocess.TimeoutExpired:
-        raise AudioError("음성 추출 시간이 너무 오래 걸려요")
-    except FileNotFoundError:
-        raise AudioError("ffmpeg 이 없어요")
-    chunks = sorted(
-        os.path.join(workdir, name)
-        for name in os.listdir(workdir)
-        if name.startswith("chunk_") and name.endswith(".mp3")
-    )
-    chunks = [c for c in chunks if os.path.getsize(c) > 1000]
-    if not chunks and proc.returncode != 0:
-        raise AudioError("음성 스트림을 내려받지 못했어요")
-    if not chunks:
-        raise AudioError("음성이 비어 있어요")
-    return chunks
+    last_error = AudioError("음성 스트림을 내려받지 못했어요")
+    for kind, source_url in sources[:4]:
+        for name in os.listdir(workdir):
+            if name.startswith("chunk_") and name.endswith(".mp3"):
+                os.remove(os.path.join(workdir, name))
+        common = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+        ]
+        tail = [
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "32k",
+            "-f",
+            "segment",
+            "-segment_time",
+            str(CHUNK_SECONDS),
+            "-reset_timestamps",
+            "1",
+            "-y",
+            pattern,
+        ]
+        if max_seconds and max_seconds > 0:
+            tail = ["-t", str(int(max_seconds))] + tail
+        try:
+            if kind == "mp4":
+                headers = "Referer: https://chzzk.naver.com/\r\nUser-Agent: " + USER_AGENT + "\r\n"
+                cmd = common + ["-headers", headers, "-i", source_url] + tail
+            else:
+                playlist_path = os.path.join(workdir, "audio.m3u8")
+                rewrite_playlist(source_url, playlist_path)
+                cmd = common + ["-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-i", playlist_path] + tail
+            try:
+                proc = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=max(600, int(max_seconds * 1.5))
+                )
+            except subprocess.TimeoutExpired:
+                last_error = AudioError("음성 추출 시간이 너무 오래 걸려요")
+                continue
+            except FileNotFoundError:
+                raise AudioError("ffmpeg 이 없어요")
+            chunks = sorted(
+                os.path.join(workdir, name)
+                for name in os.listdir(workdir)
+                if name.startswith("chunk_") and name.endswith(".mp3")
+            )
+            chunks = [c for c in chunks if os.path.getsize(c) > 1000]
+            if chunks and (proc.returncode == 0 or len(chunks) >= 1):
+                return chunks
+            if proc.returncode != 0:
+                last_error = AudioError("음성 스트림을 내려받지 못했어요")
+        except AudioError as e:
+            last_error = e
+        except Exception:
+            last_error = AudioError("음성 스트림을 내려받지 못했어요")
+    raise last_error
 
 
 def encode_multipart(fields, files):
