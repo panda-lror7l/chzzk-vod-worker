@@ -29,6 +29,11 @@ on:
         required: false
         type: string
         default: ""
+      force_local:
+        description: "Groq 없이 로컬 faster-whisper로만 전사 (검증용)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,12 +45,21 @@ concurrency:
 jobs:
   summarize:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Cache faster-whisper model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: "${{ runner.os }}-hf-whisper-${{ vars.LOCAL_WHISPER_MODEL || 'small' }}-v1"
+      - name: Install faster-whisper
+        run: python3 -m pip install -r requirements.txt
       - name: Ensure ffmpeg
         run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Summarize
@@ -58,6 +72,10 @@ jobs:
           REQUESTER_TAG: ${{ inputs.requester_tag }}
           MODE: ${{ inputs.mode }}
           STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
+          FORCE_LOCAL: ${{ inputs.force_local }}
+          LOCAL_WHISPER_MODEL: ${{ vars.LOCAL_WHISPER_MODEL }}
+          LOCAL_WHISPER_COMPUTE_TYPE: ${{ vars.LOCAL_WHISPER_COMPUTE_TYPE }}
+          TRANSCRIBE_TIME_BUDGET: ${{ vars.TRANSCRIBE_TIME_BUDGET }}
           VOD_TRANSCRIPT_URL: ${{ secrets.VOD_TRANSCRIPT_URL }}
           VOD_TRANSCRIPT_SECRET: ${{ secrets.VOD_TRANSCRIPT_SECRET }}
         run: python3 scripts/summarize.py
