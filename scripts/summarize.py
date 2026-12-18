@@ -26,7 +26,9 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 CHUNK_SECONDS = 1200
 MAX_CHAT_PAGES = 1500
 CHAT_TIME_BUDGET = 900
-TRANSCRIBE_TIME_BUDGET = 2700
+TRANSCRIBE_TIME_BUDGET = 16200  # 4시간 30분 — GitHub Actions 6시간 제한 전에 요약·전송을 마치기 위한 상한
+LOCAL_WHISPER_MODEL = "small"
+LOCAL_WHISPER_COMPUTE_TYPE = "int8"
 
 STOPWORDS = set(
     "그리고 그래서 하지만 근데 진짜 너무 엄청 완전 이거 저거 그거 여기 거기 우리 저희 아니다 맞다 한다 했다 있음 없음 하는 하고 해서 됩니다 입니다 사람 그냥 좀 더 안 못 잘 왜 뭐 뭔 누구 어디 언제 어떻게 이제 다시 아직 벌써 이미 막 딱 걍 그럼 그러면 아니야 아니지 그때 이번 저번 같아 같아요 같은 거의 정도 때문 부분 느낌 생각 때리는 듯 해요 합니다 이요 예요 이다 이에요 네요 군요 잖아 잖아요 그러니까 그러다 근데요 엥 와 헐 앗 아 오 어 음 흠 하하 하하하 ㅋㅋㅋ ㅋㅋㅋㅋ ㅎㅎㅎ".split()
@@ -580,42 +582,234 @@ def whisper_chunk(path, model, api_key):
     return status, parse_json(resp)
 
 
-def transcribe_chunks(chunks, api_key, chunk_seconds, on_chunk=None):
+_local_whisper_model = None
+_local_whisper_lock = threading.Lock()
+
+
+def local_whisper_model_name():
+    return env("LOCAL_WHISPER_MODEL", LOCAL_WHISPER_MODEL) or LOCAL_WHISPER_MODEL
+
+
+def local_whisper_compute_type():
+    return env("LOCAL_WHISPER_COMPUTE_TYPE", LOCAL_WHISPER_COMPUTE_TYPE) or LOCAL_WHISPER_COMPUTE_TYPE
+
+
+def load_local_whisper_model():
+    global _local_whisper_model
+    with _local_whisper_lock:
+        if _local_whisper_model is not None:
+            return _local_whisper_model
+        from faster_whisper import WhisperModel
+
+        name = local_whisper_model_name()
+        compute_type = local_whisper_compute_type()
+        log(f"local whisper: loading model={name} device=cpu compute_type={compute_type}")
+        model = WhisperModel(name, device="cpu", compute_type=compute_type)
+        _local_whisper_model = model
+        return model
+
+
+def reset_local_whisper_model():
+    global _local_whisper_model
+    with _local_whisper_lock:
+        _local_whisper_model = None
+
+
+def transcribe_local_chunk(model, path):
+    segments_iter, _info = model.transcribe(path, language="ko", vad_filter=True)
+    segments = []
+    texts = []
+    for seg in segments_iter:
+        text = str(getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        texts.append(text)
+        segments.append(
+            {
+                "start": float(getattr(seg, "start", 0) or 0),
+                "end": float(getattr(seg, "end", 0) or 0),
+                "text": text,
+            }
+        )
+    return {"text": " ".join(texts), "segments": segments}
+
+
+def _emit_transcribe_status(on_status, done, current, total, local, fallback, *, switched=False, message=""):
+    if not on_status:
+        return
+    try:
+        on_status(
+            {
+                "done": done,
+                "current": current,
+                "total": total,
+                "local": bool(local),
+                "fallback": bool(fallback),
+                "switched": bool(switched),
+                "message": message,
+            }
+        )
+    except Exception:
+        pass
+
+
+def transcribe_chunks(
+    chunks,
+    api_key,
+    chunk_seconds,
+    on_chunk=None,
+    on_status=None,
+    time_budget=None,
+    started_at=None,
+    clock=None,
+):
     transcript_lines = []
     covered = 0
     reason = ""
-    started = time.monotonic()
+    now = clock or time.monotonic
+    budget = TRANSCRIBE_TIME_BUDGET if time_budget is None else time_budget
+    started = now() if started_at is None else started_at
+    total = len(chunks)
     models = ["whisper-large-v3-turbo", "whisper-large-v3"]
+    local_mode = not str(api_key or "").strip()
+    fallback = False
+    local_model = None
+
     for index, path in enumerate(chunks):
-        if time.monotonic() - started > TRANSCRIBE_TIME_BUDGET:
+        if now() - started >= budget:
             reason = "time_budget"
+            _emit_transcribe_status(
+                on_status,
+                index,
+                min(index + 1, total) if total else 0,
+                total,
+                local_mode,
+                fallback,
+                message="실행 시간 한도에 도달해 전사를 마무리했어요",
+            )
             break
         offset = index * chunk_seconds
-        used = None
+        current = index + 1
         result = None
-        for model in models:
-            for attempt in range(3):
-                status, data = whisper_chunk(path, model, api_key)
-                if status == 200 and isinstance(data, dict):
-                    used = model
-                    result = data
+        engine_local = local_mode
+        groq_status = 0
+        groq_auth_failed = False
+
+        if not local_mode:
+            for model in models:
+                for attempt in range(2):
+                    status, data = whisper_chunk(path, model, api_key)
+                    if status == 200 and isinstance(data, dict):
+                        result = data
+                        break
+                    groq_status = status
+                    if status == 429:
+                        break
+                    if status in (500, 502, 503):
+                        time.sleep(3)
+                        continue
+                    if status in (401, 403):
+                        groq_auth_failed = True
                     break
-                if status == 429:
-                    time.sleep(4 + attempt * 6)
+                if result is not None:
+                    break
+                if groq_auth_failed:
+                    break
+                if groq_status == 429:
                     continue
-                if status in (500, 502, 503):
-                    time.sleep(3)
-                    continue
+                if groq_status not in (500, 502, 503):
+                    break
+            if result is None:
+                local_mode = True
+                fallback = True
+                engine_local = True
+                if groq_status == 429:
+                    switch_note = "Groq 한도에 걸려 로컬 AI로 전환했어요"
+                elif groq_auth_failed:
+                    switch_note = "Groq 인증에 실패해 로컬 AI로 전환했어요"
+                else:
+                    switch_note = "Groq 호출에 실패해 로컬 AI로 전환했어요"
+                log(f"groq transcribe failed (http {groq_status}) → local faster-whisper fallback")
+                _emit_transcribe_status(
+                    on_status,
+                    index,
+                    current,
+                    total,
+                    local=True,
+                    fallback=True,
+                    switched=True,
+                    message=switch_note,
+                )
+
+        if result is None and local_mode:
+            if now() - started >= budget:
+                reason = "time_budget"
+                _emit_transcribe_status(
+                    on_status,
+                    index,
+                    current,
+                    total,
+                    local=True,
+                    fallback=fallback,
+                    message="실행 시간 한도에 도달해 전사를 마무리했어요",
+                )
                 break
-            if result is not None:
+            try:
+                if local_model is None:
+                    _emit_transcribe_status(
+                        on_status,
+                        index,
+                        current,
+                        total,
+                        local=True,
+                        fallback=fallback,
+                        message="로컬 AI 모델을 준비하고 있어요…",
+                    )
+                    local_model = load_local_whisper_model()
+                if now() - started >= budget:
+                    reason = "time_budget"
+                    _emit_transcribe_status(
+                        on_status,
+                        index,
+                        current,
+                        total,
+                        local=True,
+                        fallback=fallback,
+                        message="실행 시간 한도에 도달해 전사를 마무리했어요",
+                    )
+                    break
+                _emit_transcribe_status(
+                    on_status,
+                    index,
+                    current,
+                    total,
+                    local=True,
+                    fallback=fallback,
+                    message="로컬 AI로 이어서 전사 중…" if fallback else "로컬 AI로 전사 중…",
+                )
+                result = transcribe_local_chunk(local_model, path)
+                engine_local = True
+            except ImportError:
+                reason = "local_unavailable"
+                log("faster-whisper is not installed")
                 break
-            if status == 403 or status == 401:
-                reason = "auth"
+            except Exception as e:
+                reason = "local_error"
+                log("local transcribe failed: " + type(e).__name__)
                 break
-        if result is None:
+
+        if not isinstance(result, dict):
             if not reason:
-                reason = "rate_limit" if status == 429 else f"http_{status}"
+                if groq_status == 429:
+                    reason = "rate_limit"
+                elif groq_auth_failed:
+                    reason = "auth"
+                elif groq_status:
+                    reason = f"http_{groq_status}"
+                else:
+                    reason = "empty"
             break
+
         text = str(result.get("text") or "").strip()
         segments = result.get("segments")
         if isinstance(segments, list) and segments:
@@ -634,12 +828,21 @@ def transcribe_chunks(chunks, api_key, chunk_seconds, on_chunk=None):
             except Exception:
                 chunk_len = None
         covered += int(chunk_len) if chunk_len else chunk_seconds
-        log(f"transcribe chunk {index + 1}/{len(chunks)} ok")
+        log(f"transcribe chunk {index + 1}/{total} ok ({'local' if engine_local else 'groq'})")
         if on_chunk:
             try:
-                on_chunk(index + 1, len(chunks))
+                on_chunk(index + 1, total)
             except Exception:
                 pass
+        _emit_transcribe_status(
+            on_status,
+            index + 1,
+            current,
+            total,
+            local=engine_local,
+            fallback=fallback,
+            message="로컬 AI 전사 완료" if engine_local else "Groq Whisper 전사 완료",
+        )
     return "\n".join(transcript_lines), covered, reason
 
 
@@ -843,6 +1046,20 @@ STATUS_TITLES = {
     "done": "4/4 ✅ 정리 완료!",
     "failed": "❌ 정리 실패",
 }
+
+
+def audio_status_title(*, done=None, current=None, total=None, local=False, fallback=False):
+    if not total:
+        return STATUS_TITLES["audio"]
+    step = current if current else (done if done else 1)
+    step = max(1, min(int(total), int(step)))
+    if fallback:
+        engine = "로컬 AI 전환"
+    elif local:
+        engine = "로컬 AI"
+    else:
+        engine = "Groq Whisper"
+    return f"2/4 🎧 음성 인식 중 ({engine} · {step}/{int(total)} 구간)"
 
 
 def status_payload(title, lines, color=STATUS_ACTIVE_COLOR, url=None, timestamp=None):
@@ -1137,6 +1354,7 @@ def send_error(token, channel_id, text, video_no=None):
 
 
 def main():
+    run_started = time.monotonic()
     video_no = env("VIDEO_NO")
     channel_id = env("DISCORD_CHANNEL_ID")
     requester = env("REQUESTER_TAG")[:60]
@@ -1146,6 +1364,16 @@ def main():
     discord_token = env("DISCORD_BOT_TOKEN")
     groq_key = env("GROQ_API_KEY")
     gemini_key = env("GEMINI_API_KEY")
+    force_local = env("FORCE_LOCAL").lower() in ("1", "true", "yes", "on")
+    transcribe_key = "" if force_local else groq_key
+    try:
+        transcribe_budget = int(
+            env("TRANSCRIBE_TIME_BUDGET", str(TRANSCRIBE_TIME_BUDGET)) or str(TRANSCRIBE_TIME_BUDGET)
+        )
+    except ValueError:
+        transcribe_budget = TRANSCRIBE_TIME_BUDGET
+    if transcribe_budget <= 0:
+        transcribe_budget = TRANSCRIBE_TIME_BUDGET
     max_audio_seconds = int(env("MAX_AUDIO_SECONDS", "28800") or "28800")
     dry_run = env("DRY_RUN") == "1"
     status_message_id = env("STATUS_MESSAGE_ID")
@@ -1211,7 +1439,7 @@ def main():
         notice = ""
         covered = 0
         reason = ""
-        if mode == "auto" and groq_key:
+        if mode == "auto":
             try:
                 status.update(
                     STATUS_TITLES["audio"], base_lines + ["• 오디오 추출 중…"], force=True, url=video_url
@@ -1220,22 +1448,44 @@ def main():
                     log("audio: extracting")
                     chunks = extract_audio(meta, workdir, max_audio_seconds)
                     log(f"audio: {len(chunks)} chunk(s)")
+                    engine_label = "Groq Whisper" if transcribe_key else "로컬 AI"
                     status.update(
                         STATUS_TITLES["audio"],
-                        base_lines + [f"• 오디오 추출 완료 ({len(chunks)}개 구간)", "• 음성 인식 시작…"],
+                        base_lines
+                        + [
+                            f"• 오디오 추출 완료 ({len(chunks)}개 구간)",
+                            f"• 음성 인식 시작… ({engine_label})",
+                        ],
                         force=True,
                         url=video_url,
                     )
 
-                    def on_chunk(done, total):
-                        status.update(
-                            STATUS_TITLES["audio"],
-                            base_lines + [f"• 오디오 추출 완료 ({total}개 구간)", f"• 음성 인식 {done}/{total} 구간"],
-                            url=video_url,
+                    def on_transcribe_status(state, total_chunks=len(chunks)):
+                        total = int(state.get("total") or total_chunks)
+                        done = int(state.get("done") or 0)
+                        current = int(
+                            state.get("current") or (done + 1 if done < total else total) or 1
                         )
+                        local = bool(state.get("local"))
+                        fallback = bool(state.get("fallback"))
+                        title = audio_status_title(
+                            done=done, current=current, total=total, local=local, fallback=fallback
+                        )
+                        lines = base_lines + [
+                            f"• 오디오 추출 완료 ({total}개 구간)",
+                            f"• 음성 인식 {done}/{total} 구간 완료",
+                        ]
+                        if state.get("message"):
+                            lines.append(f"• {state['message']}")
+                        status.update(title, lines, force=bool(state.get("switched")), url=video_url)
 
                     transcript, covered, reason = transcribe_chunks(
-                        chunks, groq_key, CHUNK_SECONDS, on_chunk=on_chunk
+                        chunks,
+                        transcribe_key,
+                        CHUNK_SECONDS,
+                        on_status=on_transcribe_status,
+                        time_budget=transcribe_budget,
+                        started_at=run_started,
                     )
             except AudioError:
                 transcript = ""
@@ -1244,8 +1494,6 @@ def main():
                 transcript = ""
                 reason = "audio"
             log(f"transcribe: lines={len(transcript.splitlines())} covered={covered}s reason={reason or 'ok'}")
-        elif mode == "auto" and not groq_key:
-            reason = "no_key"
 
         if mode == "chat_only" or not transcript:
             status.update(
@@ -1261,14 +1509,23 @@ def main():
             total_for_label = duration_sec or covered
             if covered and total_for_label and covered < total_for_label * 0.9:
                 transcript_label = f"음성 전사 {fmt_ts(covered)}분량 + 채팅"
-                notice = "음성 전사가 방송 앞부분 일부만 되어 있어요. 나머지는 채팅 기록으로 정리했어요."
+                if reason == "time_budget":
+                    notice = "실행 시간 한도에 가까워져, 여기까지 전사한 앞부분 대본과 채팅 기록으로 정리했어요."
+                else:
+                    notice = "음성 전사가 방송 앞부분 일부만 되어 있어요. 나머지는 채팅 기록으로 정리했어요."
             else:
                 transcript_label = "음성 전사 + 채팅"
+                if reason == "time_budget":
+                    notice = "실행 시간 한도에 가까워져, 여기까지 모은 대본과 채팅 기록으로 정리했어요."
         else:
             transcript_label = "채팅만"
             if mode == "auto":
                 if reason == "rate_limit":
                     notice = "음성 전사 한도에 걸려서 채팅 기록만으로 정리했어요."
+                elif reason == "time_budget":
+                    notice = "실행 시간 한도에 가까워져 채팅 기록만으로 정리했어요."
+                elif reason == "local_unavailable":
+                    notice = "로컬 음성 인식(faster-whisper)을 불러오지 못해서 채팅 기록만으로 정리했어요."
                 elif reason == "no_key":
                     pass
                 else:
