@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -116,7 +117,7 @@ def fetch_video_meta(video_no):
     raise UserError("치지직 영상 정보를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.")
 
 
-def _fetch_chat_range(video_no, start_ms, end_ms, deadline, duration_sec):
+def _fetch_chat_range(video_no, start_ms, end_ms, deadline, duration_sec, on_batch=None):
     cursor = int(start_ms)
     pages = 0
     out = []
@@ -134,6 +135,7 @@ def _fetch_chat_range(video_no, start_ms, end_ms, deadline, duration_sec):
         if not batch:
             done = True
             break
+        added = 0
         for raw in batch:
             key = (raw.get("userIdHash"), raw.get("messageTime"), raw.get("playerMessageTime"), raw.get("content"))
             if key in seen:
@@ -148,6 +150,12 @@ def _fetch_chat_range(video_no, start_ms, end_ms, deadline, duration_sec):
             if end_ms is not None and t_ms >= end_ms:
                 continue
             out.append(msg)
+            added += 1
+        if on_batch and added:
+            try:
+                on_batch(added)
+            except Exception:
+                pass
         nxt = content.get("nextPlayerMessageTime")
         pages += 1
         if not isinstance(nxt, (int, float)) or nxt <= cursor:
@@ -164,7 +172,7 @@ def _fetch_chat_range(video_no, start_ms, end_ms, deadline, duration_sec):
     return out, done
 
 
-def fetch_chats(video_no, duration_sec):
+def fetch_chats(video_no, duration_sec, on_progress=None):
     deadline = time.monotonic() + CHAT_TIME_BUDGET
     total_ms = int(duration_sec * 1000) if duration_sec else 0
     if total_ms >= 3600 * 1000:
@@ -173,15 +181,34 @@ def fetch_chats(video_no, duration_sec):
         workers = 4
     else:
         workers = 1
+    collected = [0]
+    progress_lock = threading.Lock()
+
+    def report(count):
+        if not on_progress:
+            return
+        with progress_lock:
+            collected[0] += count
+            total = collected[0]
+        try:
+            on_progress(total)
+        except Exception:
+            pass
+
     if workers == 1 or total_ms <= 0:
-        results = [_fetch_chat_range(video_no, 0, None, deadline, duration_sec)]
+        results = [_fetch_chat_range(video_no, 0, None, deadline, duration_sec, on_batch=report)]
     else:
         bounds = [int(total_ms * i / workers) for i in range(workers)]
         bounds.append(total_ms + 120000)
         ranges = [(bounds[i], bounds[i + 1]) for i in range(workers)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(
-                pool.map(lambda rg: _fetch_chat_range(video_no, rg[0], rg[1], deadline, duration_sec), ranges)
+                pool.map(
+                    lambda rg: _fetch_chat_range(
+                        video_no, rg[0], rg[1], deadline, duration_sec, on_batch=report
+                    ),
+                    ranges,
+                )
             )
     messages = []
     seen = set()
@@ -553,7 +580,7 @@ def whisper_chunk(path, model, api_key):
     return status, parse_json(resp)
 
 
-def transcribe_chunks(chunks, api_key, chunk_seconds):
+def transcribe_chunks(chunks, api_key, chunk_seconds, on_chunk=None):
     transcript_lines = []
     covered = 0
     reason = ""
@@ -608,6 +635,11 @@ def transcribe_chunks(chunks, api_key, chunk_seconds):
                 chunk_len = None
         covered += int(chunk_len) if chunk_len else chunk_seconds
         log(f"transcribe chunk {index + 1}/{len(chunks)} ok")
+        if on_chunk:
+            try:
+                on_chunk(index + 1, len(chunks))
+            except Exception:
+                pass
     return "\n".join(transcript_lines), covered, reason
 
 
@@ -799,30 +831,49 @@ def split_chunks(text, limit=3900):
     return [c for c in chunks if c]
 
 
-def discord_post(token, channel_id, payload):
-    body = json.dumps(payload).encode("utf-8")
-    cmd = [
-        "curl",
-        "-sS",
-        "-m",
-        "30",
-        "-X",
-        "POST",
-        "-w",
-        "\n%{http_code}",
-        "-H",
-        "Authorization: Bot " + token,
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-        f"{DISCORD_API}/channels/{channel_id}/messages",
-    ]
-    try:
-        proc = subprocess.run(cmd, input=body, capture_output=True, timeout=45)
-    except Exception:
-        return 0, {}
-    out = proc.stdout.decode("utf-8", "replace")
+STATUS_ACTIVE_COLOR = 0x5865F2
+STATUS_DONE_COLOR = 0x00C73C
+STATUS_FAILED_COLOR = 0xD9534F
+STATUS_FOOTER = "치지직 다시보기 정리"
+STATUS_TITLES = {
+    "collect": "1/4 🔍 영상 정보 · 채팅 수집 중",
+    "audio": "2/4 🎧 오디오 추출 · 음성 인식 중",
+    "chat_only": "2/4 💬 채팅 하이라이트 분석 중",
+    "summary": "3/4 🤖 AI 요약 생성 중",
+    "done": "4/4 ✅ 정리 완료!",
+    "failed": "❌ 정리 실패",
+}
+
+
+def status_payload(title, lines, color=STATUS_ACTIVE_COLOR, url=None, timestamp=None):
+    embed = {
+        "title": str(title)[:250],
+        "color": color,
+        "description": "\n".join(str(line) for line in lines if line)[:4000],
+        "footer": {"text": STATUS_FOOTER},
+    }
+    if url:
+        embed["url"] = url
+    if timestamp:
+        embed["timestamp"] = timestamp
+    return {"embeds": [embed], "allowed_mentions": {"parse": []}}
+
+
+def vod_url(video_no):
+    return f"https://chzzk.naver.com/video/{video_no}"
+
+
+def actions_run_url():
+    server = env("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    repo = env("GITHUB_REPOSITORY")
+    run_id = env("GITHUB_RUN_ID")
+    if repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return ""
+
+
+def parse_curl_response(raw):
+    out = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
     parts = out.rsplit("\n", 1)
     status = 0
     if len(parts) == 2:
@@ -836,6 +887,95 @@ def discord_post(token, channel_id, payload):
     if not isinstance(data, dict):
         data = {}
     return status, data
+
+
+def discord_request(token, method, path, payload):
+    body = json.dumps(payload).encode("utf-8")
+    cmd = [
+        "curl",
+        "-sS",
+        "-m",
+        "30",
+        "-X",
+        method,
+        "-w",
+        "\n%{http_code}",
+        "-H",
+        "Authorization: Bot " + token,
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+        f"{DISCORD_API}{path}",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=body, capture_output=True, timeout=45)
+    except Exception:
+        return 0, {}
+    return parse_curl_response(proc.stdout)
+
+
+def discord_post(token, channel_id, payload):
+    return discord_request(token, "POST", f"/channels/{channel_id}/messages", payload)
+
+
+def patch_discord_message(token, channel_id, message_id, payload, request=discord_request, sleeper=time.sleep):
+    path = f"/channels/{channel_id}/messages/{message_id}"
+    try:
+        status, data = request(token, "PATCH", path, payload)
+        if status == 429:
+            try:
+                wait = float(data.get("retry_after") or 0)
+            except Exception:
+                wait = 0
+            sleeper(min(max(wait, 0.5), 5.0))
+            status, data = request(token, "PATCH", path, payload)
+        return 200 <= status < 300
+    except Exception:
+        return False
+
+
+class StatusReporter:
+    """디스코드 진행 상황 메시지를 PATCH 로 고친다 — 무슨 일이 있어도 본 작업을 막지 않는다."""
+
+    def __init__(
+        self,
+        token,
+        channel_id,
+        message_id,
+        *,
+        enabled=True,
+        patcher=None,
+        clock=time.monotonic,
+        min_interval=3.0,
+    ):
+        self.token = token
+        self.channel_id = channel_id
+        self.message_id = message_id
+        self.enabled = bool(enabled and token and channel_id and message_id)
+        self.patcher = patcher or patch_discord_message
+        self.clock = clock
+        self.min_interval = min_interval
+        self.last_at = -10**9
+        self.lock = threading.Lock()
+
+    def update(self, title, lines, *, force=False, color=STATUS_ACTIVE_COLOR, url=None, timestamp=None):
+        if not self.enabled:
+            return False
+        if not force and self.clock() - self.last_at < self.min_interval:
+            return False
+        with self.lock:
+            now = self.clock()
+            if not force and now - self.last_at < self.min_interval:
+                return False
+            self.last_at = now
+            payload = status_payload(title, lines, color=color, url=url, timestamp=timestamp)
+            try:
+                ok = bool(self.patcher(self.token, self.channel_id, self.message_id, payload))
+            except Exception:
+                ok = False
+            log(f"status: {'ok' if ok else 'failed'} — {str(title)[:60]}")
+            return ok
 
 
 def send_summary(token, channel_id, meta, summary, requester, transcript_label, notice):
@@ -902,10 +1042,21 @@ def main():
     gemini_key = env("GEMINI_API_KEY")
     max_audio_seconds = int(env("MAX_AUDIO_SECONDS", "28800") or "28800")
     dry_run = env("DRY_RUN") == "1"
+    status_message_id = env("STATUS_MESSAGE_ID")
+    if not re.fullmatch(r"\d{1,25}", status_message_id):
+        status_message_id = ""
     mask(channel_id)
     mask(requester)
+    mask(status_message_id)
+    status = StatusReporter(discord_token, channel_id, status_message_id, enabled=not dry_run)
 
     if not re.fullmatch(r"\d{1,12}", video_no):
+        status.update(
+            STATUS_TITLES["failed"],
+            ["• 원인: 영상 번호를 확인해 주세요."],
+            force=True,
+            color=STATUS_FAILED_COLOR,
+        )
         log("invalid video_no")
         return 2
     if not channel_id or not re.fullmatch(r"\d{1,25}", channel_id):
@@ -914,6 +1065,7 @@ def main():
     if not discord_token and not dry_run:
         log("missing discord token")
         return 2
+    video_url = vod_url(video_no)
 
     meta = None
     try:
@@ -921,14 +1073,29 @@ def main():
         duration_sec = int(meta.get("duration") or 0)
         title = str(meta.get("videoTitle") or "")[:80]
         log(f"meta ok: duration={duration_sec}s")
+        base_lines = [f"• 다시보기: {video_url}"]
+        if title:
+            base_lines.append(f"• 제목: {title}")
+        if duration_sec:
+            base_lines.append(f"• 길이: {fmt_duration(duration_sec)}")
+        status.update(STATUS_TITLES["collect"], base_lines + ["• 채팅: 불러오는 중…"], force=True, url=video_url)
+
+        def on_chat_progress(count):
+            status.update(STATUS_TITLES["collect"], base_lines + [f"• 채팅: {count:,}개 수집 중…"], url=video_url)
 
         messages, chats_complete = [], False
         try:
-            messages, chats_complete = fetch_chats(video_no, duration_sec)
+            messages, chats_complete = fetch_chats(video_no, duration_sec, on_progress=on_chat_progress)
         except Exception:
             messages, chats_complete = [], False
         chat = analyze_chats(messages, duration_sec)
         log(f"chats: {chat['total']} messages, complete={chats_complete}")
+        status.update(
+            STATUS_TITLES["collect"],
+            base_lines + [f"• 채팅: {chat['total']:,}개 수집" + (" 완료" if chats_complete else " (일부만)")],
+            force=True,
+            url=video_url,
+        )
         chat_text = chat_digest(chat, duration_sec)
         if not chats_complete:
             chat_text += "\n(채팅 수집이 일부만 됐거나 끝까지 못 읽었어요.)"
@@ -940,11 +1107,30 @@ def main():
         reason = ""
         if mode == "auto" and groq_key:
             try:
+                status.update(
+                    STATUS_TITLES["audio"], base_lines + ["• 오디오 추출 중…"], force=True, url=video_url
+                )
                 with tempfile.TemporaryDirectory(prefix="vod_") as workdir:
                     log("audio: extracting")
                     chunks = extract_audio(meta, workdir, max_audio_seconds)
                     log(f"audio: {len(chunks)} chunk(s)")
-                    transcript, covered, reason = transcribe_chunks(chunks, groq_key, CHUNK_SECONDS)
+                    status.update(
+                        STATUS_TITLES["audio"],
+                        base_lines + [f"• 오디오 추출 완료 ({len(chunks)}개 구간)", "• 음성 인식 시작…"],
+                        force=True,
+                        url=video_url,
+                    )
+
+                    def on_chunk(done, total):
+                        status.update(
+                            STATUS_TITLES["audio"],
+                            base_lines + [f"• 오디오 추출 완료 ({total}개 구간)", f"• 음성 인식 {done}/{total} 구간"],
+                            url=video_url,
+                        )
+
+                    transcript, covered, reason = transcribe_chunks(
+                        chunks, groq_key, CHUNK_SECONDS, on_chunk=on_chunk
+                    )
             except AudioError:
                 transcript = ""
                 reason = "audio"
@@ -954,6 +1140,14 @@ def main():
             log(f"transcribe: lines={len(transcript.splitlines())} covered={covered}s reason={reason or 'ok'}")
         elif mode == "auto" and not groq_key:
             reason = "no_key"
+
+        if mode == "chat_only" or not transcript:
+            status.update(
+                STATUS_TITLES["chat_only"],
+                base_lines + [f"• 채팅 {chat['total']:,}개 하이라이트·키워드 정리 완료"],
+                force=True,
+                url=video_url,
+            )
 
         if mode == "chat_only":
             transcript_label = "채팅만 (빠른 정리)"
@@ -976,6 +1170,17 @@ def main():
 
         transcript_note = (
             f"전사 범위: 약 {fmt_ts(covered)}까지" if transcript and covered else ""
+        )
+        status.update(
+            STATUS_TITLES["summary"],
+            base_lines
+            + [
+                f"• 채팅 {chat['total']:,}개",
+                f"• {transcript_label}",
+                "• AI가 방송 내용을 정리하고 있어요…",
+            ],
+            force=True,
+            url=video_url,
         )
         prompt = build_prompt(meta, chat_text, transcript, mode, transcript_note)
         summary = ""
@@ -1005,17 +1210,61 @@ def main():
         ok = send_summary(discord_token, channel_id, meta, summary, requester, transcript_label, notice)
         if not ok:
             log("discord send failed")
+            status.update(
+                STATUS_TITLES["failed"],
+                [f"• 다시보기: {video_url}", "• 원인: 요약을 디스코드로 보내지 못했어요."],
+                force=True,
+                color=STATUS_FAILED_COLOR,
+                url=video_url,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
             return 1
+        done_lines = base_lines + [
+            f"• 채팅 {chat['total']:,}개 · {transcript_label}",
+            "• 요약을 이 채널로 보냈어요.",
+            f"• 완료: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} KST",
+        ]
+        run_url = actions_run_url()
+        if run_url:
+            done_lines.append(f"• 실행 기록: {run_url}")
+        status.update(
+            STATUS_TITLES["done"],
+            done_lines,
+            force=True,
+            color=STATUS_DONE_COLOR,
+            url=video_url,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        )
         log("done")
         return 0
     except UserError as e:
         if not dry_run:
-            send_error(discord_token, channel_id, str(e), video_no)
+            message = str(e)
+            patched = status.update(
+                STATUS_TITLES["failed"],
+                [f"• 다시보기: {video_url}", f"• 원인: {message}"],
+                force=True,
+                color=STATUS_FAILED_COLOR,
+                url=video_url,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            if not patched:
+                send_error(discord_token, channel_id, message, video_no)
         log("failed: user error")
         return 1
     except Exception as e:
         if not dry_run:
-            send_error(discord_token, channel_id, "정리 중 예상치 못한 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.", video_no)
+            message = "정리 중 예상치 못한 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요."
+            patched = status.update(
+                STATUS_TITLES["failed"],
+                [f"• 다시보기: {video_url}", f"• 원인: {message}"],
+                force=True,
+                color=STATUS_FAILED_COLOR,
+                url=video_url,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            if not patched:
+                send_error(discord_token, channel_id, message, video_no)
         log("failed: " + type(e).__name__)
         return 1
 
