@@ -24,6 +24,11 @@ on:
           - auto
           - chat_only
         default: auto
+      status_message_id:
+        description: "진행 상태를 업데이트할 디스코드 메시지"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -52,4 +57,5 @@ jobs:
           DISCORD_CHANNEL_ID: ${{ inputs.discord_channel_id }}
           REQUESTER_TAG: ${{ inputs.requester_tag }}
           MODE: ${{ inputs.mode }}
+          STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
         run: python3 scripts/summarize.py
