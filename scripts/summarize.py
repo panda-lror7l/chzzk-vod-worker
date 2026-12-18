@@ -919,6 +919,112 @@ def discord_post(token, channel_id, payload):
     return discord_request(token, "POST", f"/channels/{channel_id}/messages", payload)
 
 
+def transcript_filename(video_no):
+    return f"transcript_{video_no}.txt"
+
+
+def build_transcript_text(meta, video_no, transcript, chat, chat_text):
+    title = str((meta or {}).get("videoTitle") or "").strip()
+    channel = str(((meta or {}).get("channel") or {}).get("channelName") or "").strip()
+    lines = [f"치지직 다시보기 정리 — {title or video_no}"]
+    if channel:
+        lines.append(f"채널: {channel}")
+    lines.append(f"다시보기: {vod_url(video_no)}")
+    lines.append("")
+    if transcript and transcript.strip():
+        lines.append("[음성 인식 전체 대본]")
+        lines.append(transcript.strip())
+    elif chat and chat.get("total") and chat_text and chat_text.strip():
+        lines.append("[채팅 분석 · 흐름 로그]")
+        lines.append(chat_text.strip())
+    else:
+        return ""
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_transcript_message_payload(video_no, title, filename, has_button=True):
+    heading = "📄 전체 대본"
+    if title:
+        heading += f" · {title}"
+    embed = {
+        "title": heading[:250],
+        "url": vod_url(video_no),
+        "color": STATUS_DONE_COLOR,
+        "description": f"`{filename}` 파일로 전체 대본을 첨부했어요.\n아래 버튼을 누르면 앱 안에서 페이지로 넘겨 볼 수 있어요.",
+        "footer": {"text": STATUS_FOOTER},
+    }
+    payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
+    if has_button:
+        payload["components"] = [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 1,
+                        "label": "📖 전체 대본 보기",
+                        "custom_id": f"vod_transcript:{video_no}:0",
+                    }
+                ],
+            }
+        ]
+    return payload
+
+
+def save_transcript_to_bot(video_no, title, content):
+    url = env("VOD_TRANSCRIPT_URL")
+    secret = env("VOD_TRANSCRIPT_SECRET")
+    if not url or not secret or not content or not content.strip():
+        return False
+    payload = {"videoNo": str(video_no), "title": str(title or "")[:200], "transcript": content}
+    status, _, _ = http_request(
+        url,
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + secret,
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        },
+        data=json.dumps(payload).encode("utf-8"),
+        timeout=30,
+    )
+    return 200 <= status < 300
+
+
+def build_transcript_upload_body(payload, filename, content):
+    return encode_multipart(
+        [("payload_json", json.dumps(payload))],
+        [("files[0]", filename, "text/plain; charset=utf-8", content.encode("utf-8"))],
+    )
+
+
+def discord_upload_file(token, channel_id, payload, filename, content):
+    body, ctype = build_transcript_upload_body(payload, filename, content)
+    cmd = [
+        "curl",
+        "-sS",
+        "-m",
+        "60",
+        "-X",
+        "POST",
+        "-w",
+        "\n%{http_code}",
+        "-H",
+        "Authorization: Bot " + token,
+        "-H",
+        "Content-Type: " + ctype,
+        "--data-binary",
+        "@-",
+        f"{DISCORD_API}/channels/{channel_id}/messages",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=body, capture_output=True, timeout=75)
+    except Exception:
+        return 0, {}
+    return parse_curl_response(proc.stdout)
+
+
 def patch_discord_message(token, channel_id, message_id, payload, request=discord_request, sleeper=time.sleep):
     path = f"/channels/{channel_id}/messages/{message_id}"
     try:
@@ -1219,11 +1325,29 @@ def main():
                 timestamp=datetime.now(timezone.utc).isoformat(),
             )
             return 1
+
+        transcript_text = build_transcript_text(meta, video_no, transcript, chat, chat_text)
+        transcript_name = transcript_filename(video_no)
+        if transcript_text:
+            saved = save_transcript_to_bot(video_no, title, transcript_text)
+            log(f"transcript: chars={len(transcript_text)} bot_save={'ok' if saved else 'failed'}")
+            upload_payload = build_transcript_message_payload(
+                video_no, title, transcript_name, has_button=saved
+            )
+            file_status, _ = discord_upload_file(
+                discord_token, channel_id, upload_payload, transcript_name, transcript_text
+            )
+            log(f"transcript upload: http {file_status}")
+        else:
+            log("transcript: none")
+
         done_lines = base_lines + [
             f"• 채팅 {chat['total']:,}개 · {transcript_label}",
             "• 요약을 이 채널로 보냈어요.",
-            f"• 완료: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} KST",
         ]
+        if transcript_text:
+            done_lines.append(f"• 전체 대본: {transcript_name}")
+        done_lines.append(f"• 완료: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} KST")
         run_url = actions_run_url()
         if run_url:
             done_lines.append(f"• 실행 기록: {run_url}")

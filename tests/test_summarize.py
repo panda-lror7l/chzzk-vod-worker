@@ -182,6 +182,122 @@ class WorkflowTests(unittest.TestCase):
         text = (ROOT / ".github" / "workflows" / "summarize.yml").read_text(encoding="utf-8")
         self.assertIn("status_message_id:", text)
         self.assertIn("STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}", text)
+        self.assertIn("VOD_TRANSCRIPT_URL: ${{ secrets.VOD_TRANSCRIPT_URL }}", text)
+        self.assertIn("VOD_TRANSCRIPT_SECRET: ${{ secrets.VOD_TRANSCRIPT_SECRET }}", text)
+
+
+class TranscriptTests(unittest.TestCase):
+    META = {
+        "videoNo": "16614495",
+        "videoTitle": "테스트 방송",
+        "channel": {"channelName": "테스트"},
+    }
+
+    def test_filename(self):
+        self.assertEqual(summarize.transcript_filename("16614495"), "transcript_16614495.txt")
+
+    def test_transcript_text_uses_full_transcript(self):
+        text = summarize.build_transcript_text(
+            self.META, "16614495", "[00:00:01] 안녕\n[00:00:05] 반가워", {"total": 2}, "- 전체 채팅: 2개"
+        )
+        self.assertIn("치지직 다시보기 정리 — 테스트 방송", text)
+        self.assertIn("채널: 테스트", text)
+        self.assertIn("https://chzzk.naver.com/video/16614495", text)
+        self.assertIn("[음성 인식 전체 대본]", text)
+        self.assertIn("[00:00:05] 반가워", text)
+        self.assertTrue(text.endswith("\n"))
+
+    def test_transcript_text_uses_chat_log_when_no_transcript(self):
+        text = summarize.build_transcript_text(
+            self.META, "16614495", "", {"total": 3}, "- 전체 채팅: 3개\n- 자주 나온 단어: 노래(2)"
+        )
+        self.assertIn("[채팅 분석 · 흐름 로그]", text)
+        self.assertIn("자주 나온 단어", text)
+
+    def test_transcript_text_empty_when_nothing_to_attach(self):
+        self.assertEqual(summarize.build_transcript_text(self.META, "16614495", "", {"total": 0}, "x"), "")
+        self.assertEqual(summarize.build_transcript_text(self.META, "16614495", "   ", {}, ""), "")
+
+    def test_transcript_message_payload_button(self):
+        payload = summarize.build_transcript_message_payload("16614495", "테스트 방송", "transcript_16614495.txt")
+        embed = payload["embeds"][0]
+        self.assertIn("테스트 방송", embed["title"])
+        self.assertIn("transcript_16614495.txt", embed["description"])
+        button = payload["components"][0]["components"][0]
+        self.assertEqual(button["label"], "📖 전체 대본 보기")
+        self.assertEqual(button["custom_id"], "vod_transcript:16614495:0")
+        self.assertEqual(payload["components"][0]["type"], 1)
+        without = summarize.build_transcript_message_payload(
+            "16614495", "테스트 방송", "transcript_16614495.txt", has_button=False
+        )
+        self.assertNotIn("components", without)
+
+    def test_save_transcript_to_bot_posts_json_with_bearer(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append({"url": url, "method": method, "headers": headers, "data": data, "timeout": timeout})
+            return 200, b'{"ok":true}', {}
+
+        env = {
+            "VOD_TRANSCRIPT_URL": "https://bot.example.workers.dev/vod-transcript",
+            "VOD_TRANSCRIPT_SECRET": "shared-secret",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            summarize, "http_request", side_effect=fake_http
+        ):
+            ok = summarize.save_transcript_to_bot("16614495", "테스트 방송", "[음성 인식 전체 대본]\n...")
+        self.assertTrue(ok)
+        self.assertEqual(calls[0]["url"], env["VOD_TRANSCRIPT_URL"])
+        self.assertEqual(calls[0]["method"], "POST")
+        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer shared-secret")
+        body = json.loads(calls[0]["data"].decode("utf-8"))
+        self.assertEqual(body["videoNo"], "16614495")
+        self.assertEqual(body["title"], "테스트 방송")
+        self.assertIn("전체 대본", body["transcript"])
+
+    def test_save_transcript_to_bot_fails_without_env(self):
+        with mock.patch.dict(os.environ, {"VOD_TRANSCRIPT_URL": "", "VOD_TRANSCRIPT_SECRET": ""}, clear=False), mock.patch.object(
+            summarize, "http_request"
+        ) as http:
+            self.assertFalse(summarize.save_transcript_to_bot("1", "t", "x"))
+        http.assert_not_called()
+        with mock.patch.dict(
+            os.environ, {"VOD_TRANSCRIPT_URL": "https://bot/vod-transcript", "VOD_TRANSCRIPT_SECRET": "s"}, clear=False
+        ), mock.patch.object(summarize, "http_request", return_value=(401, b"", {})):
+            self.assertFalse(summarize.save_transcript_to_bot("1", "t", "x"))
+
+    def test_upload_body_is_multipart_with_file_and_button(self):
+        payload = summarize.build_transcript_message_payload("16614495", "방송", "transcript_16614495.txt")
+        body, ctype = summarize.build_transcript_upload_body(
+            payload, "transcript_16614495.txt", "[00:00:01] 안녕"
+        )
+        self.assertTrue(ctype.startswith("multipart/form-data; boundary="))
+        text = body.decode("utf-8")
+        self.assertIn('name="payload_json"', text)
+        self.assertIn('name="files[0]"; filename="transcript_16614495.txt"', text)
+        self.assertIn("vod_transcript:16614495:0", text)
+        self.assertIn("[00:00:01] 안녕", text)
+
+    def test_discord_upload_file_calls_curl(self):
+        seen = {}
+
+        class Proc:
+            stdout = b'{"id":"123"}\n200'
+
+        def fake_run(cmd, input=None, capture_output=None, timeout=None):
+            seen["cmd"] = cmd
+            seen["input"] = input
+            return Proc()
+
+        payload = summarize.build_transcript_message_payload("16614495", "방송", "transcript_16614495.txt")
+        with mock.patch.object(summarize.subprocess, "run", side_effect=fake_run):
+            status, data = summarize.discord_upload_file("tok", "111", payload, "transcript_16614495.txt", "안녕")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"id": "123"})
+        self.assertIn("/channels/111/messages", seen["cmd"][-1])
+        self.assertTrue(any(str(arg).startswith("Content-Type: multipart/form-data") for arg in seen["cmd"]))
+        self.assertIn(b'filename="transcript_16614495.txt"', seen["input"])
 
 
 class MainFlowTests(unittest.TestCase):
@@ -269,6 +385,67 @@ class MainFlowTests(unittest.TestCase):
             code = summarize.main()
         self.assertEqual(code, 0)
         patcher.assert_not_called()
+
+    def test_chat_only_saves_and_uploads_transcript_with_button(self):
+        messages = [
+            (1.0, "노래 틀어줘", "common", "시청자1", 0),
+            (5.0, "ㅋㅋㅋㅋ", "common", "시청자2", 0),
+        ]
+        uploads = []
+        saved = []
+
+        def fake_save(video_no, title, content):
+            saved.append({"video_no": video_no, "title": title, "content": content})
+            return True
+
+        def fake_upload(token, channel_id, payload, filename, content):
+            uploads.append({"payload": payload, "filename": filename, "content": content})
+            return 200, {}
+
+        env = dict(self.ENV, MODE="chat_only", GEMINI_API_KEY="gem")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            summarize, "fetch_video_meta", return_value=dict(self.META)
+        ), mock.patch.object(summarize, "fetch_chats", return_value=(messages, True)), mock.patch.object(
+            summarize, "gemini_generate", return_value=("요약 " * 80, "gemini")
+        ), mock.patch.object(summarize, "send_summary", return_value=True), mock.patch.object(
+            summarize, "patch_discord_message", return_value=True
+        ), mock.patch.object(summarize, "save_transcript_to_bot", side_effect=fake_save), mock.patch.object(
+            summarize, "discord_upload_file", side_effect=fake_upload
+        ):
+            code = summarize.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["video_no"], "16614495")
+        self.assertIn("[채팅 분석 · 흐름 로그]", saved[0]["content"])
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0]["filename"], "transcript_16614495.txt")
+        self.assertEqual(uploads[0]["content"], saved[0]["content"])
+        button = uploads[0]["payload"]["components"][0]["components"][0]
+        self.assertEqual(button["custom_id"], "vod_transcript:16614495:0")
+
+    def test_transcript_upload_without_button_when_save_fails(self):
+        messages = [(1.0, "안녕", "common", "시청자1", 0)]
+        uploads = []
+
+        def fake_upload(token, channel_id, payload, filename, content):
+            uploads.append({"payload": payload, "filename": filename})
+            return 200, {}
+
+        env = dict(self.ENV, MODE="chat_only", GEMINI_API_KEY="gem")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            summarize, "fetch_video_meta", return_value=dict(self.META)
+        ), mock.patch.object(summarize, "fetch_chats", return_value=(messages, True)), mock.patch.object(
+            summarize, "gemini_generate", return_value=("요약 " * 80, "gemini")
+        ), mock.patch.object(summarize, "send_summary", return_value=True), mock.patch.object(
+            summarize, "patch_discord_message", return_value=True
+        ), mock.patch.object(summarize, "save_transcript_to_bot", return_value=False), mock.patch.object(
+            summarize, "discord_upload_file", side_effect=fake_upload
+        ):
+            code = summarize.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(uploads), 1)
+        self.assertNotIn("components", uploads[0]["payload"])
+        self.assertEqual(uploads[0]["filename"], "transcript_16614495.txt")
 
 
 if __name__ == "__main__":
