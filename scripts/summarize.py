@@ -973,7 +973,7 @@ def build_transcript_message_payload(video_no, title, filename, has_button=True)
 
 def save_transcript_to_bot(video_no, title, content):
     url = env("VOD_TRANSCRIPT_URL")
-    secret = env("VOD_TRANSCRIPT_SECRET")
+    secret = env("VOD_TRANSCRIPT_SECRET") or env("DISCORD_BOT_TOKEN")
     if not url or not secret or not content or not content.strip():
         return False
     payload = {"videoNo": str(video_no), "title": str(title or "")[:200], "transcript": content}

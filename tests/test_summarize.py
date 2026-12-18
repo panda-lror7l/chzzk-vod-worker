@@ -257,15 +257,36 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("전체 대본", body["transcript"])
 
     def test_save_transcript_to_bot_fails_without_env(self):
-        with mock.patch.dict(os.environ, {"VOD_TRANSCRIPT_URL": "", "VOD_TRANSCRIPT_SECRET": ""}, clear=False), mock.patch.object(
-            summarize, "http_request"
-        ) as http:
+        with mock.patch.dict(
+            os.environ,
+            {"VOD_TRANSCRIPT_URL": "", "VOD_TRANSCRIPT_SECRET": "", "DISCORD_BOT_TOKEN": ""},
+            clear=False,
+        ), mock.patch.object(summarize, "http_request") as http:
             self.assertFalse(summarize.save_transcript_to_bot("1", "t", "x"))
         http.assert_not_called()
         with mock.patch.dict(
             os.environ, {"VOD_TRANSCRIPT_URL": "https://bot/vod-transcript", "VOD_TRANSCRIPT_SECRET": "s"}, clear=False
         ), mock.patch.object(summarize, "http_request", return_value=(401, b"", {})):
             self.assertFalse(summarize.save_transcript_to_bot("1", "t", "x"))
+
+    def test_save_transcript_to_bot_falls_back_to_bot_token(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append(headers)
+            return 200, b"{}", {}
+
+        env = {
+            "VOD_TRANSCRIPT_URL": "https://bot/vod-transcript",
+            "VOD_TRANSCRIPT_SECRET": "",
+            "DISCORD_BOT_TOKEN": "bot-token-fallback",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            summarize, "http_request", side_effect=fake_http
+        ):
+            ok = summarize.save_transcript_to_bot("1", "t", "대본")
+        self.assertTrue(ok)
+        self.assertEqual(calls[0]["Authorization"], "Bearer bot-token-fallback")
 
     def test_upload_body_is_multipart_with_file_and_button(self):
         payload = summarize.build_transcript_message_payload("16614495", "방송", "transcript_16614495.txt")
