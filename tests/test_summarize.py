@@ -201,6 +201,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLessEqual(timeout, 360)
         requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         self.assertIn("faster-whisper", requirements)
+        self.assertIn("av==18.1.1", requirements)
 
 
 class TranscriptTests(unittest.TestCase):

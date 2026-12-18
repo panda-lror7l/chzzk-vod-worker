@@ -795,7 +795,7 @@ def transcribe_chunks(
                 break
             except Exception as e:
                 reason = "local_error"
-                log("local transcribe failed: " + type(e).__name__)
+                log("local transcribe failed: " + type(e).__name__ + ": " + str(e)[:200])
                 break
 
         if not isinstance(result, dict):
