@@ -58,4 +58,6 @@ jobs:
           REQUESTER_TAG: ${{ inputs.requester_tag }}
           MODE: ${{ inputs.mode }}
           STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
+          VOD_TRANSCRIPT_URL: ${{ secrets.VOD_TRANSCRIPT_URL }}
+          VOD_TRANSCRIPT_SECRET: ${{ secrets.VOD_TRANSCRIPT_SECRET }}
         run: python3 scripts/summarize.py
