@@ -1197,7 +1197,9 @@ def fallback_cafe_review(meta, chat, tone=CAFE_REVIEW_DEFAULT_TONE):
         for p in peaks:
             sample = ""
             if p.get("samples"):
-                sample = f" '{p['samples'][0]}' 같은 채팅이 오가던 구간이에요."
+                first = " ".join(str(p["samples"][0]).split())
+                if 2 <= len(first) <= 30 and not re.fullmatch(r"[ㅋㅎㅠㅜ캬ㅑㅏㅓㅗㅜㅣ!?\s]+", first):
+                    sample = f" '{first}' 같은 채팅이 오가던 구간이에요."
             body.append(f"({fmt_ts(p['start'])}) 무렵에는 채팅 {p['count']}개가 몰렸어요.{sample}")
     else:
         body.append("채팅 기록과 음성 전사가 충분하지 않아 구체적인 장면은 담지 못했어요.")
