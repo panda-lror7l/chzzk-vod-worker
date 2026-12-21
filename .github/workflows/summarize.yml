@@ -23,12 +23,27 @@ on:
         options:
           - auto
           - chat_only
+          - cafe_review
         default: auto
+      tone:
+        description: "카페 후기 말투 (mode=cafe_review)"
+        required: false
+        type: choice
+        options:
+          - 담백한 팬 후기
+          - 감동/응원 느낌
+          - 짧고 굵은 핵심
+        default: 담백한 팬 후기
       status_message_id:
         description: "진행 상태를 업데이트할 디스코드 메시지"
         required: false
         type: string
         default: ""
+      dry_run:
+        description: "디스코드 전송 없이 결과 파일만 생성 (검증용)"
+        required: false
+        type: boolean
+        default: false
       force_local:
         description: "Groq 없이 로컬 faster-whisper로만 전사 (검증용)"
         required: false
@@ -71,7 +86,10 @@ jobs:
           DISCORD_CHANNEL_ID: ${{ inputs.discord_channel_id }}
           REQUESTER_TAG: ${{ inputs.requester_tag }}
           MODE: ${{ inputs.mode }}
+          TONE: ${{ inputs.tone }}
           STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          SUMMARY_FILE: ${{ inputs.mode == 'cafe_review' && format('cafe_review_{0}.txt', inputs.video_no) || '' }}
           FORCE_LOCAL: ${{ inputs.force_local }}
           LOCAL_WHISPER_MODEL: ${{ vars.LOCAL_WHISPER_MODEL }}
           LOCAL_WHISPER_COMPUTE_TYPE: ${{ vars.LOCAL_WHISPER_COMPUTE_TYPE }}
@@ -79,3 +97,10 @@ jobs:
           VOD_TRANSCRIPT_URL: ${{ secrets.VOD_TRANSCRIPT_URL }}
           VOD_TRANSCRIPT_SECRET: ${{ secrets.VOD_TRANSCRIPT_SECRET }}
         run: python3 scripts/summarize.py
+      - name: Upload cafe review txt
+        if: ${{ inputs.mode == 'cafe_review' && inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe_review_${{ inputs.video_no }}
+          path: cafe_review_${{ inputs.video_no }}.txt
+          if-no-files-found: error
