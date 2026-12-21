@@ -1012,6 +1012,269 @@ def fallback_summary(meta, chat):
     return "\n".join(lines) + "\n\n> AI 요약 호출이 실패해서 채팅 통계만으로 정리했어요."
 
 
+CAFE_REVIEW_TAGS = ("[제목 추천]", "[본문]", "[참고 타임스탬프]")
+EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+CAFE_REVIEW_DEFAULT_TONE = "담백한 팬 후기"
+CAFE_REVIEW_TONES = {
+    "담백한 팬 후기": {
+        "guide": "과장 없이 차분하게, 방송을 본 팬이 카페에 일기를 남기듯 담백하게 써. 좋았던 장면은 구체적으로 짚어.",
+        "length": "1,200~2,400자",
+    },
+    "감동/응원 느낌": {
+        "guide": "방송에서 느낀 감동과 응원의 마음을 조금 따뜻하게 담아. 다만 과장된 감탄이나 상투적인 문장은 쓰지 마.",
+        "length": "1,200~2,400자",
+    },
+    "짧고 굵은 핵심": {
+        "guide": "짧고 간결하게. 꼭 기억할 장면과 멘트, 타임스탬프만 골라 핵심만 써.",
+        "length": "500~1,000자",
+    },
+}
+CAFE_REVIEW_TONE_ALIASES = {
+    "plain": "담백한 팬 후기",
+    "담백": "담백한 팬 후기",
+    "담백한팬후기": "담백한 팬 후기",
+    "warm": "감동/응원 느낌",
+    "감동": "감동/응원 느낌",
+    "응원": "감동/응원 느낌",
+    "감동응원": "감동/응원 느낌",
+    "감동응원느낌": "감동/응원 느낌",
+    "short": "짧고 굵은 핵심",
+    "짧고": "짧고 굵은 핵심",
+    "짧게": "짧고 굵은 핵심",
+    "짧고굵은핵심": "짧고 굵은 핵심",
+}
+
+
+def normalize_cafe_tone(value):
+    raw = " ".join(str(value or "").split()).strip()
+    if not raw:
+        return CAFE_REVIEW_DEFAULT_TONE
+    if raw in CAFE_REVIEW_TONES:
+        return raw
+    key = raw.lower().replace(" ", "")
+    if key in CAFE_REVIEW_TONE_ALIASES:
+        return CAFE_REVIEW_TONE_ALIASES[key]
+    for label in CAFE_REVIEW_TONES:
+        if key == label.lower().replace(" ", ""):
+            return label
+    return CAFE_REVIEW_DEFAULT_TONE
+
+
+def cafe_review_filename(video_no):
+    return f"cafe_review_{video_no}.txt"
+
+
+def build_cafe_review_prompt(meta, chat_text, transcript, tone, transcript_note):
+    tone_label = normalize_cafe_tone(tone)
+    tone_info = CAFE_REVIEW_TONES[tone_label]
+    title = meta.get("videoTitle") or ""
+    channel = (meta.get("channel") or {}).get("channelName") or ""
+    duration = int(meta.get("duration") or 0)
+    tags = ", ".join(meta.get("tags") or [])
+    category = meta.get("videoCategoryValue") or meta.get("videoCategory") or ""
+    lines = [
+        "너는 치지직 다시보기를 본 팬이야. 아래 자료만 보고 네이버 카페 게시판에 바로 붙여넣을 수 있는 팬 후기 초안을 써 줘.",
+        "",
+        "[말투]",
+        f"- {tone_label}: {tone_info['guide']}",
+        f"- 분량: {tone_info['length']} 정도",
+        "",
+        "[절대 지킬 규칙]",
+        "- 아래 자료에 실제로 나온 내용만 근거로 써. 자료에 없는 장면, 멘트, 게임·노래 제목, 에피소드, 감정은 절대 지어내지 마.",
+        "- 확실하지 않은 고유명사(게임·노래·인물)는 억지로 적지 말고 자연스럽게 넘어가.",
+        "- 마크다운 기호 금지: **굵게**, __밑줄__, ## 제목, ###, ---, ===, > 인용, `백틱`, *, - 같은 목록 기호를 본문에 쓰지 마. 제목도 그냥 한 줄 글자로 써.",
+        "- 이모지는 정말 필요할 때만 0~2개. 이모티콘·특수문자로 꾸미지 마.",
+        "- '오늘도 정말 뜻깊고 행복한 시간이었습니다', '함께해 주셔서 감사합니다', '다음에도 많은 사랑 부탁드립니다' 같은 딱딱한 AI 말투와 상투적인 문장을 쓰지 마.",
+        "- 사람이 카페에 후기를 쓰듯 자연스럽고 담백하게 써. 과장된 칭찬, 번역체, 보고서 말투 금지.",
+        "- 타임스탬프는 (01:23:45) 형식으로 적고, 실제 자료에서 확인한 시각만 써.",
+        "- 아래 세 덩어리의 제목과 순서를 그대로 지켜. 앞뒤에 다른 설명이나 인사말을 덧붙이지 마.",
+        "",
+        "[출력 형식]",
+        "[제목 추천]",
+        "1. ...",
+        "2. ...",
+        "3. ...",
+        "",
+        "[본문]",
+        "(도입 1~2줄: 이 방송을 본 소감이나 가벼운 인사)",
+        "(방송 주요 흐름·재밌었던 장면·코너 이야기를 시간 순으로 풀어 쓰면서 (00:00:00) 형식의 타임스탬프를 문장 안에 자연스럽게 녹이기)",
+        "(기억에 남은 멘트나 채팅 반응을 실제 자료에 있는 그대로 한두 줄 인용)",
+        "(마무리 1~2줄: 짧은 소감. 상투적인 마무리 금지)",
+        "",
+        "[참고 타임스탬프]",
+        "(00:00:00) 본문에서 다루지 않았거나 다시 보면 좋은 구간을 한 줄에 하나씩 몇 개",
+        "",
+        "[영상 정보]",
+        f"- 제목: {title}",
+        f"- 채널: {channel}",
+        f"- 길이: {fmt_duration(duration)}",
+        f"- 방송일: {meta.get('publishDate') or ''}",
+        f"- 카테고리: {category}",
+        f"- 태그: {tags}",
+        f"- 말투: {tone_label}",
+        "",
+        "[채팅 분석 내용]",
+        chat_text,
+        "",
+        "[음성 전사 대본]",
+    ]
+    if transcript:
+        if transcript_note:
+            lines.append(transcript_note)
+        lines.append(transcript[:800000])
+    else:
+        lines.append("음성 전사 없음 (채팅만으로 작성)")
+    return "\n".join(lines)
+
+
+def sanitize_cafe_review(text):
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw = re.sub(r"^\s*```[a-zA-Z0-9_-]*\s*$", "", raw, flags=re.M)
+    raw = raw.replace("```", "")
+    raw = raw.replace("**", "").replace("__", "").replace("`", "")
+    raw = re.sub(r"^\s{0,3}#{1,6}\s*", "", raw, flags=re.M)
+    raw = re.sub(r"^\s*(?:-{3,}|\*{3,}|_{3,}|={3,})\s*$", "", raw, flags=re.M)
+    raw = re.sub(r"^\s*>\s?", "", raw, flags=re.M)
+    raw = re.sub(r"^\s*[-*•]\s+", "", raw, flags=re.M)
+    start = raw.find("[제목 추천]")
+    if start > 0:
+        raw = raw[start:]
+    raw = "\n".join(line.rstrip() for line in raw.split("\n"))
+    raw = re.sub(r"\n{3,}", "\n\n", raw).strip()
+    if len(EMOJI_RE.findall(raw)) > 2:
+        raw = EMOJI_RE.sub("", raw)
+        raw = re.sub(r"[ \t]{2,}", " ", raw)
+        raw = re.sub(r"\n{3,}", "\n\n", raw).strip()
+    return raw
+
+
+def has_cafe_review_sections(text):
+    body = str(text or "")
+    positions = [body.find(tag) for tag in CAFE_REVIEW_TAGS]
+    return all(p >= 0 for p in positions) and positions == sorted(positions)
+
+
+def fallback_cafe_review(meta, chat, tone=CAFE_REVIEW_DEFAULT_TONE):
+    tone_label = normalize_cafe_tone(tone)
+    title = str(meta.get("videoTitle") or "치지직 다시보기").strip()
+    channel = str((meta.get("channel") or {}).get("channelName") or "").strip()
+    duration_sec = int(meta.get("duration") or 0)
+    publish = str(meta.get("publishDate") or "").strip()
+    date_part = publish[:10] if re.match(r"\d{4}-\d{2}-\d{2}", publish) else ""
+    titles = []
+    if channel and date_part:
+        titles.append(f"{date_part} {channel} 다시보기 후기")
+    elif channel:
+        titles.append(f"{channel} 다시보기 후기")
+    else:
+        titles.append(f"{title} 다시보기 후기")
+    titles.append(f"'{title}' 보고 왔어요")
+    if chat.get("total"):
+        titles.append(f"{title} 짧은 감상 ({chat['total']:,}개 채팅과 함께)")
+    else:
+        titles.append(f"{title} 기억에 남는 장면")
+    while len(titles) < 3:
+        titles.append(f"{title} 후기 {len(titles) + 1}")
+
+    body = []
+    intro = (channel + "의 " if channel else "") + f"'{title}' 다시보기를 보고 적어 봅니다."
+    body.append(intro)
+    body.append("AI 후기 생성이 안 돼서 채팅 기록에서 확인한 내용만 담았어요.")
+    if duration_sec:
+        body.append(f"방송 길이는 {fmt_duration(duration_sec)}였어요.")
+    if chat.get("total"):
+        words = ", ".join(f"'{w}'" for w, _ in chat.get("top_words", [])[:5])
+        line = f"채팅은 모두 {chat['total']:,}개가 올라왔고, 참여한 시청자는 약 {chat.get('unique', 0):,}명이었어요."
+        if words:
+            line += f" 채팅에서 자주 보인 말은 {words} 쪽이었어요."
+        body.append(line)
+        peaks = sorted(chat.get("peaks", []), key=lambda p: -p["count"])[:3]
+        for p in peaks:
+            sample = ""
+            if p.get("samples"):
+                sample = f" '{p['samples'][0]}' 같은 채팅이 오가던 구간이에요."
+            body.append(f"({fmt_ts(p['start'])}) 무렵에는 채팅 {p['count']}개가 몰렸어요.{sample}")
+    else:
+        body.append("채팅 기록과 음성 전사가 충분하지 않아 구체적인 장면은 담지 못했어요.")
+    body.append("전체 방송 내용은 다시보기에서 직접 확인해 주세요.")
+
+    stamps = []
+    for p in sorted(chat.get("peaks", []), key=lambda x: x["start"])[:5]:
+        words = ", ".join(w for w, _ in p.get("words", [])[:3])
+        note = f"채팅 {p['count']}개가 몰린 구간" + (f" ({words})" if words else "")
+        stamps.append(f"({fmt_ts(p['start'])}) {note}")
+    if not stamps:
+        stamps.append("(00:00:00) 다시보기 시작 지점")
+
+    lines = ["[제목 추천]"]
+    for i, opt in enumerate(titles[:3], 1):
+        lines.append(f"{i}. {opt}")
+    lines += ["", "[본문]", "\n".join(body), "", "[참고 타임스탬프]", "\n".join(stamps)]
+    return "\n".join(lines)
+
+
+def finalize_cafe_review(raw_text, meta, chat, tone=CAFE_REVIEW_DEFAULT_TONE):
+    cleaned = sanitize_cafe_review(raw_text)
+    if len(cleaned) < 150 or not has_cafe_review_sections(cleaned):
+        return fallback_cafe_review(meta, chat, tone)
+    return cleaned
+
+
+def send_cafe_review(token, channel_id, meta, content, requester="", transcript_label="", tone_label="", notice=""):
+    video_no = str(meta.get("videoNo") or "")
+    filename = cafe_review_filename(video_no)
+    header_lines = []
+    if notice:
+        header_lines.append(f"⚠️ {notice}")
+    header_lines.append(f"`{filename}` 파일을 첨부했어요. 파일을 열어 그대로 복사해 카페에 붙여넣으면 돼요.")
+    header = "\n".join(header_lines) + "\n\n"
+    footer_parts = [CAFE_STATUS_FOOTER]
+    channel_name = str((meta.get("channel") or {}).get("channelName") or "")[:200]
+    if channel_name:
+        footer_parts.append(channel_name)
+    if tone_label:
+        footer_parts.append(tone_label)
+    if transcript_label:
+        footer_parts.append(transcript_label)
+    if requester:
+        footer_parts.append("요청 " + requester)
+    footer_text = " · ".join(footer_parts)[:2000]
+
+    preview_budget = max(200, 3900 - len(header))
+    description = header + content[:preview_budget]
+    if len(content) > preview_budget:
+        description += "\n\n… 전체 내용은 첨부한 파일에서 확인해 주세요."
+    embed = {
+        "title": ("📝 카페 후기 초안" + (f" · {tone_label}" if tone_label else ""))[:250],
+        "url": vod_url(video_no),
+        "color": STATUS_DONE_COLOR,
+        "description": description[:4096],
+        "footer": {"text": footer_text},
+    }
+    payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
+    status, _ = discord_upload_file(token, channel_id, payload, filename, content)
+    if status not in (200, 201):
+        log(f"cafe review upload failed: http {status}")
+        return False
+    rest = content[preview_budget:]
+    if rest:
+        for i, chunk in enumerate(split_chunks(rest, 3900)[:8]):
+            page_embed = {
+                "title": f"📝 카페 후기 초안 ({i + 2})",
+                "url": vod_url(video_no),
+                "color": STATUS_DONE_COLOR,
+                "description": chunk[:4096],
+                "footer": {"text": footer_text},
+            }
+            post_status, _ = discord_post(
+                token, channel_id, {"embeds": [page_embed], "allowed_mentions": {"parse": []}}
+            )
+            if post_status not in (200, 201):
+                break
+            time.sleep(0.3)
+    return True
+
+
 def split_chunks(text, limit=3900):
     chunks = []
     cur = []
@@ -1047,6 +1310,15 @@ STATUS_TITLES = {
     "failed": "❌ 정리 실패",
 }
 
+CAFE_STATUS_FOOTER = "치지직 다시보기 카페 후기"
+CAFE_STATUS_TITLES = {
+    "collect": "1/4 🔍 영상 정보 · 채팅 수집 중",
+    "audio": "2/4 🎧 오디오 추출 · 음성 인식 중",
+    "chat_only": "2/4 💬 채팅 하이라이트 분석 중",
+    "summary": "3/4 ✍️ 카페 후기 초안 작성 중",
+    "done": "4/4 ✅ 카페 후기 초안 완성!",
+    "failed": "❌ 후기 초안 실패",
+}
 
 def audio_status_title(*, done=None, current=None, total=None, local=False, fallback=False):
     if not total:
@@ -1062,12 +1334,12 @@ def audio_status_title(*, done=None, current=None, total=None, local=False, fall
     return f"2/4 🎧 음성 인식 중 ({engine} · {step}/{int(total)} 구간)"
 
 
-def status_payload(title, lines, color=STATUS_ACTIVE_COLOR, url=None, timestamp=None):
+def status_payload(title, lines, color=STATUS_ACTIVE_COLOR, url=None, timestamp=None, footer=STATUS_FOOTER):
     embed = {
         "title": str(title)[:250],
         "color": color,
         "description": "\n".join(str(line) for line in lines if line)[:4000],
-        "footer": {"text": STATUS_FOOTER},
+        "footer": {"text": footer or STATUS_FOOTER},
     }
     if url:
         embed["url"] = url
@@ -1271,6 +1543,7 @@ class StatusReporter:
         patcher=None,
         clock=time.monotonic,
         min_interval=3.0,
+        footer=STATUS_FOOTER,
     ):
         self.token = token
         self.channel_id = channel_id
@@ -1279,6 +1552,7 @@ class StatusReporter:
         self.patcher = patcher or patch_discord_message
         self.clock = clock
         self.min_interval = min_interval
+        self.footer = footer or STATUS_FOOTER
         self.last_at = -10**9
         self.lock = threading.Lock()
 
@@ -1292,7 +1566,9 @@ class StatusReporter:
             if not force and now - self.last_at < self.min_interval:
                 return False
             self.last_at = now
-            payload = status_payload(title, lines, color=color, url=url, timestamp=timestamp)
+            payload = status_payload(
+                title, lines, color=color, url=url, timestamp=timestamp, footer=self.footer
+            )
             try:
                 ok = bool(self.patcher(self.token, self.channel_id, self.message_id, payload))
             except Exception:
@@ -1359,8 +1635,12 @@ def main():
     channel_id = env("DISCORD_CHANNEL_ID")
     requester = env("REQUESTER_TAG")[:60]
     mode = env("MODE", "auto")
-    if mode not in ("auto", "chat_only"):
+    if mode not in ("auto", "chat_only", "cafe_review"):
         mode = "auto"
+    cafe_mode = mode == "cafe_review"
+    tone_label = normalize_cafe_tone(env("TONE"))
+    titles = CAFE_STATUS_TITLES if cafe_mode else STATUS_TITLES
+    footer = CAFE_STATUS_FOOTER if cafe_mode else STATUS_FOOTER
     discord_token = env("DISCORD_BOT_TOKEN")
     groq_key = env("GROQ_API_KEY")
     gemini_key = env("GEMINI_API_KEY")
@@ -1382,11 +1662,13 @@ def main():
     mask(channel_id)
     mask(requester)
     mask(status_message_id)
-    status = StatusReporter(discord_token, channel_id, status_message_id, enabled=not dry_run)
+    status = StatusReporter(
+        discord_token, channel_id, status_message_id, enabled=not dry_run, footer=footer
+    )
 
     if not re.fullmatch(r"\d{1,12}", video_no):
         status.update(
-            STATUS_TITLES["failed"],
+            titles["failed"],
             ["• 원인: 영상 번호를 확인해 주세요."],
             force=True,
             color=STATUS_FAILED_COLOR,
@@ -1412,10 +1694,10 @@ def main():
             base_lines.append(f"• 제목: {title}")
         if duration_sec:
             base_lines.append(f"• 길이: {fmt_duration(duration_sec)}")
-        status.update(STATUS_TITLES["collect"], base_lines + ["• 채팅: 불러오는 중…"], force=True, url=video_url)
+        status.update(titles["collect"], base_lines + ["• 채팅: 불러오는 중…"], force=True, url=video_url)
 
         def on_chat_progress(count):
-            status.update(STATUS_TITLES["collect"], base_lines + [f"• 채팅: {count:,}개 수집 중…"], url=video_url)
+            status.update(titles["collect"], base_lines + [f"• 채팅: {count:,}개 수집 중…"], url=video_url)
 
         messages, chats_complete = [], False
         try:
@@ -1425,7 +1707,7 @@ def main():
         chat = analyze_chats(messages, duration_sec)
         log(f"chats: {chat['total']} messages, complete={chats_complete}")
         status.update(
-            STATUS_TITLES["collect"],
+            titles["collect"],
             base_lines + [f"• 채팅: {chat['total']:,}개 수집" + (" 완료" if chats_complete else " (일부만)")],
             force=True,
             url=video_url,
@@ -1439,10 +1721,10 @@ def main():
         notice = ""
         covered = 0
         reason = ""
-        if mode == "auto":
+        if mode in ("auto", "cafe_review"):
             try:
                 status.update(
-                    STATUS_TITLES["audio"], base_lines + ["• 오디오 추출 중…"], force=True, url=video_url
+                    titles["audio"], base_lines + ["• 오디오 추출 중…"], force=True, url=video_url
                 )
                 with tempfile.TemporaryDirectory(prefix="vod_") as workdir:
                     log("audio: extracting")
@@ -1450,7 +1732,7 @@ def main():
                     log(f"audio: {len(chunks)} chunk(s)")
                     engine_label = "Groq Whisper" if transcribe_key else "로컬 AI"
                     status.update(
-                        STATUS_TITLES["audio"],
+                        titles["audio"],
                         base_lines
                         + [
                             f"• 오디오 추출 완료 ({len(chunks)}개 구간)",
@@ -1497,12 +1779,13 @@ def main():
 
         if mode == "chat_only" or not transcript:
             status.update(
-                STATUS_TITLES["chat_only"],
+                titles["chat_only"],
                 base_lines + [f"• 채팅 {chat['total']:,}개 하이라이트·키워드 정리 완료"],
                 force=True,
                 url=video_url,
             )
 
+        done_phrase = "후기 초안에 담았어요" if cafe_mode else "정리했어요"
         if mode == "chat_only":
             transcript_label = "채팅만 (빠른 정리)"
         elif transcript:
@@ -1510,78 +1793,135 @@ def main():
             if covered and total_for_label and covered < total_for_label * 0.9:
                 transcript_label = f"음성 전사 {fmt_ts(covered)}분량 + 채팅"
                 if reason == "time_budget":
-                    notice = "실행 시간 한도에 가까워져, 여기까지 전사한 앞부분 대본과 채팅 기록으로 정리했어요."
+                    notice = f"실행 시간 한도에 가까워져, 여기까지 전사한 앞부분 대본과 채팅 기록으로 {done_phrase}."
                 else:
-                    notice = "음성 전사가 방송 앞부분 일부만 되어 있어요. 나머지는 채팅 기록으로 정리했어요."
+                    notice = f"음성 전사가 방송 앞부분 일부만 되어 있어요. 나머지는 채팅 기록으로 {done_phrase}."
             else:
                 transcript_label = "음성 전사 + 채팅"
                 if reason == "time_budget":
-                    notice = "실행 시간 한도에 가까워져, 여기까지 모은 대본과 채팅 기록으로 정리했어요."
+                    notice = f"실행 시간 한도에 가까워져, 여기까지 모은 대본과 채팅 기록으로 {done_phrase}."
         else:
             transcript_label = "채팅만"
-            if mode == "auto":
+            if mode in ("auto", "cafe_review"):
                 if reason == "rate_limit":
-                    notice = "음성 전사 한도에 걸려서 채팅 기록만으로 정리했어요."
+                    notice = f"음성 전사 한도에 걸려서 채팅 기록만으로 {done_phrase}."
                 elif reason == "time_budget":
-                    notice = "실행 시간 한도에 가까워져 채팅 기록만으로 정리했어요."
+                    notice = f"실행 시간 한도에 가까워져 채팅 기록만으로 {done_phrase}."
                 elif reason == "local_unavailable":
-                    notice = "로컬 음성 인식(faster-whisper)을 불러오지 못해서 채팅 기록만으로 정리했어요."
+                    notice = f"로컬 음성 인식(faster-whisper)을 불러오지 못해서 채팅 기록만으로 {done_phrase}."
                 elif reason == "no_key":
                     pass
                 else:
-                    notice = "음성 전사를 불러오지 못해서 채팅 기록만으로 정리했어요."
+                    notice = f"음성 전사를 불러오지 못해서 채팅 기록만으로 {done_phrase}."
 
         transcript_note = (
             f"전사 범위: 약 {fmt_ts(covered)}까지" if transcript and covered else ""
         )
-        status.update(
-            STATUS_TITLES["summary"],
-            base_lines
-            + [
-                f"• 채팅 {chat['total']:,}개",
-                f"• {transcript_label}",
-                "• AI가 방송 내용을 정리하고 있어요…",
-            ],
-            force=True,
-            url=video_url,
-        )
-        prompt = build_prompt(meta, chat_text, transcript, mode, transcript_note)
+        if cafe_mode:
+            status.update(
+                titles["summary"],
+                base_lines
+                + [
+                    f"• 채팅 {chat['total']:,}개 · {transcript_label}",
+                    f"• 말투: {tone_label}",
+                    "• AI가 카페 후기 초안을 쓰고 있어요…",
+                ],
+                force=True,
+                url=video_url,
+            )
+            prompt = build_cafe_review_prompt(meta, chat_text, transcript, tone_label, transcript_note)
+        else:
+            status.update(
+                titles["summary"],
+                base_lines
+                + [
+                    f"• 채팅 {chat['total']:,}개",
+                    f"• {transcript_label}",
+                    "• AI가 방송 내용을 정리하고 있어요…",
+                ],
+                force=True,
+                url=video_url,
+            )
+            prompt = build_prompt(meta, chat_text, transcript, mode, transcript_note)
         summary = ""
         model_used = ""
-        if gemini_key:
-            summary, model_used = gemini_generate(prompt, gemini_key)
-        if not summary and groq_key:
-            summary, model_used = groq_generate(prompt, groq_key)
-        if not summary:
-            summary = fallback_summary(meta, chat)
-            model_used = "fallback"
-        log(f"summary: model={model_used or 'none'} length={len(summary)}")
-
-        header = f"{title}\n" if title else ""
-        summary = re.sub(r"^```[a-zA-Z]*\n", "", summary).rstrip()
-        if summary.endswith("```"):
-            summary = summary[:-3].rstrip()
+        if cafe_mode:
+            raw_review = ""
+            if gemini_key:
+                raw_review, model_used = gemini_generate(prompt, gemini_key)
+            if not raw_review and groq_key:
+                raw_review, model_used = groq_generate(prompt, groq_key)
+            if not raw_review:
+                model_used = "fallback"
+            summary = finalize_cafe_review(raw_review, meta, chat, tone_label)
+            log(f"cafe_review: model={model_used or 'none'} length={len(summary)}")
+        else:
+            if gemini_key:
+                summary, model_used = gemini_generate(prompt, gemini_key)
+            if not summary and groq_key:
+                summary, model_used = groq_generate(prompt, groq_key)
+            if not summary:
+                summary = fallback_summary(meta, chat)
+                model_used = "fallback"
+            log(f"summary: model={model_used or 'none'} length={len(summary)}")
+            summary = re.sub(r"^```[a-zA-Z]*\n", "", summary).rstrip()
+            if summary.endswith("```"):
+                summary = summary[:-3].rstrip()
 
         if dry_run:
-            out_path = env("SUMMARY_FILE")
+            out_path = (env("CAFE_REVIEW_FILE") if cafe_mode else "") or env("SUMMARY_FILE")
             if out_path:
                 with open(out_path, "w", encoding="utf-8") as f:
                     f.write(summary)
-                log("dry run: summary written")
+                log("dry run: cafe review written" if cafe_mode else "dry run: summary written")
             return 0
 
-        ok = send_summary(discord_token, channel_id, meta, summary, requester, transcript_label, notice)
+        if cafe_mode:
+            ok = send_cafe_review(
+                discord_token, channel_id, meta, summary, requester, transcript_label, tone_label, notice
+            )
+        else:
+            ok = send_summary(discord_token, channel_id, meta, summary, requester, transcript_label, notice)
         if not ok:
             log("discord send failed")
             status.update(
-                STATUS_TITLES["failed"],
-                [f"• 다시보기: {video_url}", "• 원인: 요약을 디스코드로 보내지 못했어요."],
+                titles["failed"],
+                [
+                    f"• 다시보기: {video_url}",
+                    "• 원인: "
+                    + (
+                        "후기 초안을 디스코드로 보내지 못했어요."
+                        if cafe_mode
+                        else "요약을 디스코드로 보내지 못했어요."
+                    ),
+                ],
                 force=True,
                 color=STATUS_FAILED_COLOR,
                 url=video_url,
                 timestamp=datetime.now(timezone.utc).isoformat(),
             )
             return 1
+
+        if cafe_mode:
+            done_lines = base_lines + [
+                f"• 채팅 {chat['total']:,}개 · {transcript_label}",
+                f"• 말투: {tone_label}",
+                f"• 카페 후기 초안: {cafe_review_filename(video_no)}",
+                f"• 완료: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} KST",
+            ]
+            run_url = actions_run_url()
+            if run_url:
+                done_lines.append(f"• 실행 기록: {run_url}")
+            status.update(
+                titles["done"],
+                done_lines,
+                force=True,
+                color=STATUS_DONE_COLOR,
+                url=video_url,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            log("done")
+            return 0
 
         transcript_text = build_transcript_text(meta, video_no, transcript, chat, chat_text)
         transcript_name = transcript_filename(video_no)
@@ -1609,7 +1949,7 @@ def main():
         if run_url:
             done_lines.append(f"• 실행 기록: {run_url}")
         status.update(
-            STATUS_TITLES["done"],
+            titles["done"],
             done_lines,
             force=True,
             color=STATUS_DONE_COLOR,
@@ -1622,7 +1962,7 @@ def main():
         if not dry_run:
             message = str(e)
             patched = status.update(
-                STATUS_TITLES["failed"],
+                titles["failed"],
                 [f"• 다시보기: {video_url}", f"• 원인: {message}"],
                 force=True,
                 color=STATUS_FAILED_COLOR,
@@ -1637,7 +1977,7 @@ def main():
         if not dry_run:
             message = "정리 중 예상치 못한 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요."
             patched = status.update(
-                STATUS_TITLES["failed"],
+                titles["failed"],
                 [f"• 다시보기: {video_url}", f"• 원인: {message}"],
                 force=True,
                 color=STATUS_FAILED_COLOR,

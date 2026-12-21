@@ -809,5 +809,252 @@ class AudioStatusTitleTests(unittest.TestCase):
         self.assertEqual(summarize.audio_status_title(), summarize.STATUS_TITLES["audio"])
 
 
+class CafeReviewTests(unittest.TestCase):
+    META = {
+        "videoNo": "16614495",
+        "videoTitle": "테스트 방송",
+        "duration": 600,
+        "channel": {"channelName": "테스트"},
+        "publishDate": "2026-01-01 00:00:00",
+        "readCount": 1,
+        "thumbnailImageUrl": "",
+    }
+    REVIEW = (
+        "[제목 추천]\n"
+        "1. 추운 날 듣기 좋았던 방송\n"
+        "2. 테스트 방송 짧은 후기\n"
+        "3. 노래가 좋았던 날\n"
+        "\n"
+        "[본문]\n"
+        "한동안 바빠서 못 보다가 오랜만에 다시보기로 봤어요. (00:01:00) 무렵부터 분위기가 풀리기 시작했는데, "
+        "채팅에 '노래'라는 말이 계속 올라왔어요. (00:05:10) 구간에서는 반응이 특히 뜨거웠어요. "
+        "마무리 멘트도 담백해서 좋았어요.\n"
+        "\n"
+        "[참고 타임스탬프]\n"
+        "(00:02:30) 채팅이 몰렸던 구간\n"
+        "(00:08:00) 다시 보면 좋은 구간"
+    )
+
+    def test_workflow_has_cafe_review_mode_and_tone(self):
+        text = (ROOT / ".github" / "workflows" / "summarize.yml").read_text(encoding="utf-8")
+        self.assertIn("- cafe_review", text)
+        self.assertIn("tone:", text)
+        self.assertIn("담백한 팬 후기", text)
+        self.assertIn("TONE: ${{ inputs.tone }}", text)
+        self.assertIn("DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}", text)
+        self.assertIn("upload-artifact", text)
+
+    def test_tone_normalization(self):
+        self.assertEqual(summarize.normalize_cafe_tone(""), "담백한 팬 후기")
+        self.assertEqual(summarize.normalize_cafe_tone("아무거나"), "담백한 팬 후기")
+        self.assertEqual(summarize.normalize_cafe_tone("담백한 팬 후기"), "담백한 팬 후기")
+        self.assertEqual(summarize.normalize_cafe_tone("감동/응원 느낌"), "감동/응원 느낌")
+        self.assertEqual(summarize.normalize_cafe_tone("warm"), "감동/응원 느낌")
+        self.assertEqual(summarize.normalize_cafe_tone("짧고 굵은 핵심"), "짧고 굵은 핵심")
+        self.assertEqual(summarize.normalize_cafe_tone("짧고"), "짧고 굵은 핵심")
+        self.assertEqual(summarize.normalize_cafe_tone("short"), "짧고 굵은 핵심")
+
+    def test_filename(self):
+        self.assertEqual(summarize.cafe_review_filename("16614495"), "cafe_review_16614495.txt")
+
+    def test_prompt_has_rules_tone_and_material(self):
+        prompt = summarize.build_cafe_review_prompt(
+            self.META,
+            "- 전체 채팅: 10개",
+            "[00:01:00] 안녕하세요",
+            "감동/응원 느낌",
+            "전사 범위: 약 00:10:00까지",
+        )
+        for needle in [
+            "감동/응원 느낌",
+            "[제목 추천]",
+            "[본문]",
+            "[참고 타임스탬프]",
+            "마크다운 기호 금지",
+            "지어내지 마",
+            "(01:23:45)",
+            "뜻깊고 행복한 시간",
+            "- 전체 채팅: 10개",
+            "[00:01:00] 안녕하세요",
+            "전사 범위: 약 00:10:00까지",
+        ]:
+            self.assertIn(needle, prompt)
+        # 규칙이 대본보다 앞에 있어야 긴 대본에서도 잘리지 않는다
+        self.assertLess(prompt.find("마크다운 기호 금지"), prompt.find("[00:01:00] 안녕하세요"))
+
+    def test_sanitize_strips_markdown_and_leading_chatter(self):
+        raw = (
+            "네, 아래에 후기를 씁니다.\n\n"
+            "## [제목 추천]\n"
+            "1. **진짜** 재밌었던 방송 😀😀😀😀\n"
+            "2. 테스트 방송\n"
+            "3. `코드` 제목\n"
+            "---\n"
+            "> 인용\n"
+            "[본문]\n"
+            "- __굵은__ 내용\n"
+            "\n\n\n"
+            "[참고 타임스탬프]\n"
+            "(00:02:30) 구간\n"
+        )
+        cleaned = summarize.sanitize_cafe_review(raw)
+        self.assertTrue(cleaned.startswith("[제목 추천]"))
+        self.assertNotIn("**", cleaned)
+        self.assertNotIn("__", cleaned)
+        self.assertNotIn("##", cleaned)
+        self.assertNotIn("---", cleaned)
+        self.assertNotIn("`", cleaned)
+        self.assertNotIn("\n\n\n", cleaned)
+        self.assertIn("1. 진짜 재밌었던 방송", cleaned)
+        self.assertNotIn("😀", cleaned)
+        self.assertIn("(00:02:30) 구간", cleaned)
+
+    def test_sanitize_keeps_one_or_two_emojis(self):
+        raw = "[제목 추천]\n1. 제목 🎵\n[본문]\n좋았어요\n[참고 타임스탬프]\n(00:00:01) 시작"
+        self.assertIn("🎵", summarize.sanitize_cafe_review(raw))
+
+    def test_finalize_keeps_valid_and_falls_back_otherwise(self):
+        self.assertTrue(summarize.has_cafe_review_sections(self.REVIEW))
+        chat = {
+            "total": 2,
+            "unique": 2,
+            "top_words": [("노래", 2)],
+            "peaks": [
+                {"start": 60, "end": 120, "count": 5, "samples": ["노래 틀어줘"], "words": [("노래", 2)]}
+            ],
+        }
+        kept = summarize.finalize_cafe_review(self.REVIEW, self.META, chat)
+        self.assertEqual(kept, self.REVIEW)
+        fallback = summarize.finalize_cafe_review("**짧음**", self.META, chat, "짧고 굵은 핵심")
+        self.assertTrue(summarize.has_cafe_review_sections(fallback))
+        self.assertIn("[제목 추천]", fallback)
+        self.assertIn("(00:01:00)", fallback)
+        self.assertIn("노래", fallback)
+        self.assertFalse(summarize.has_cafe_review_sections("본문만 있음"))
+
+    def test_send_cafe_review_attaches_utf8_txt(self):
+        uploads = []
+        posts = []
+
+        def fake_upload(token, channel_id, payload, filename, content):
+            uploads.append({"token": token, "channel_id": channel_id, "payload": payload, "filename": filename, "content": content})
+            return 200, {}
+
+        def fake_post(token, channel_id, payload):
+            posts.append(payload)
+            return 200, {}
+
+        with mock.patch.object(summarize, "discord_upload_file", side_effect=fake_upload), mock.patch.object(
+            summarize, "discord_post", side_effect=fake_post
+        ):
+            ok = summarize.send_cafe_review(
+                "tok", "123", self.META, self.REVIEW, "판다", "음성 전사 + 채팅", "감동/응원 느낌", notice=""
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0]["filename"], "cafe_review_16614495.txt")
+        self.assertEqual(uploads[0]["content"], self.REVIEW)
+        embed = uploads[0]["payload"]["embeds"][0]
+        self.assertIn("카페 후기 초안", embed["title"])
+        self.assertIn("감동/응원 느낌", embed["title"])
+        self.assertIn("cafe_review_16614495.txt", embed["description"])
+        self.assertIn("[제목 추천]", embed["description"])
+        self.assertIn("치지직 다시보기 카페 후기", embed["footer"]["text"])
+        self.assertEqual(posts, [])
+
+    def test_main_cafe_review_dry_run_writes_file_without_discord(self):
+        messages = [(1.0, "노래 틀어줘", "common", "시청자1", 0)]
+        captured = {}
+
+        def fake_gemini(prompt, key):
+            captured["prompt"] = prompt
+            return self.REVIEW, "gemini"
+
+        env = {
+            "VIDEO_NO": "16614495",
+            "DISCORD_CHANNEL_ID": "0",
+            "MODE": "cafe_review",
+            "TONE": "짧고 굵은 핵심",
+            "DRY_RUN": "1",
+            "SUMMARY_FILE": "/tmp/cafe_review_test_out.txt",
+            "GEMINI_API_KEY": "gem",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            summarize, "fetch_video_meta", return_value=dict(self.META)
+        ), mock.patch.object(summarize, "fetch_chats", return_value=(messages, True)), mock.patch.object(
+            summarize, "extract_audio", return_value=["/tmp/a.mp3"]
+        ), mock.patch.object(
+            summarize, "transcribe_chunks", return_value=("[00:01:00] 안녕하세요", 600, "ok")
+        ), mock.patch.object(summarize, "gemini_generate", side_effect=fake_gemini), mock.patch.object(
+            summarize, "discord_post", side_effect=AssertionError("dry run 에서는 보내지 않는다")
+        ), mock.patch.object(
+            summarize, "discord_upload_file", side_effect=AssertionError("dry run 에서는 보내지 않는다")
+        ):
+            code = summarize.main()
+            written = Path("/tmp/cafe_review_test_out.txt").read_text(encoding="utf-8")
+            Path("/tmp/cafe_review_test_out.txt").unlink(missing_ok=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(written, self.REVIEW)
+        self.assertIn("짧고 굵은 핵심", captured["prompt"])
+        self.assertIn("[00:01:00] 안녕하세요", captured["prompt"])
+
+    def test_main_cafe_review_uploads_txt_and_skips_transcript_kv(self):
+        titles = []
+        footers = []
+
+        def fake_patch(token, channel_id, message_id, payload):
+            titles.append(payload["embeds"][0]["title"])
+            footers.append(payload["embeds"][0]["footer"]["text"])
+            return True
+
+        uploads = []
+
+        def fake_upload(token, channel_id, payload, filename, content):
+            uploads.append({"filename": filename, "content": content, "payload": payload})
+            return 200, {}
+
+        class FastReporter(summarize.StatusReporter):
+            def __init__(self, *args, **kwargs):
+                kwargs["min_interval"] = 0
+                super().__init__(*args, **kwargs)
+
+        messages = [(1.0, "노래 틀어줘", "common", "시청자1", 0)]
+        env = {
+            "VIDEO_NO": "16614495",
+            "DISCORD_CHANNEL_ID": "123456789",
+            "DISCORD_BOT_TOKEN": "tok",
+            "STATUS_MESSAGE_ID": "987654321",
+            "MODE": "cafe_review",
+            "GEMINI_API_KEY": "gem",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            summarize, "StatusReporter", FastReporter
+        ), mock.patch.object(
+            summarize, "fetch_video_meta", return_value=dict(self.META)
+        ), mock.patch.object(summarize, "fetch_chats", return_value=(messages, True)), mock.patch.object(
+            summarize, "extract_audio", return_value=["/tmp/a.mp3"]
+        ), mock.patch.object(
+            summarize, "transcribe_chunks", return_value=("[00:01:00] 안녕하세요", 600, "ok")
+        ), mock.patch.object(
+            summarize, "gemini_generate", return_value=(self.REVIEW, "gemini")
+        ), mock.patch.object(summarize, "discord_upload_file", side_effect=fake_upload), mock.patch.object(
+            summarize, "discord_post", return_value=(200, {})
+        ) as post, mock.patch.object(summarize, "patch_discord_message", side_effect=fake_patch), mock.patch.object(
+            summarize, "save_transcript_to_bot"
+        ) as save_transcript, mock.patch.object(summarize, "send_summary") as send_summary:
+            code = summarize.main()
+        self.assertEqual(code, 0)
+        save_transcript.assert_not_called()
+        send_summary.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0]["filename"], "cafe_review_16614495.txt")
+        self.assertEqual(uploads[0]["content"], self.REVIEW)
+        self.assertEqual(titles[0], summarize.CAFE_STATUS_TITLES["collect"])
+        self.assertIn(summarize.CAFE_STATUS_TITLES["summary"], titles)
+        self.assertEqual(titles[-1], summarize.CAFE_STATUS_TITLES["done"])
+        self.assertTrue(all(f == summarize.CAFE_STATUS_FOOTER for f in footers))
+
+
 if __name__ == "__main__":
     unittest.main()
