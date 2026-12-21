@@ -131,6 +131,62 @@ class SourceTests(unittest.TestCase):
         self.assertIn("file,http,https,tcp,tls,crypto", hls)
         self.assertEqual(hls[hls.index("-i") + 1], "/tmp/p.m3u8")
 
+    def test_live_rewind_playback_becomes_hls_source(self):
+        meta = {
+            "videoId": "vid",
+            "inKey": None,
+            "liveRewindPlaybackJson": json.dumps(
+                {
+                    "media": [
+                        {
+                            "protocol": "HLS",
+                            "path": "https://cdn.example/live_rewind/vod_playlist.m3u8?hdnts=x",
+                            "encodingTrack": [
+                                {"encodingTrackId": "720p", "videoHeight": 720},
+                                {"encodingTrackId": "1080p", "videoHeight": 1080},
+                            ],
+                        }
+                    ]
+                }
+            ),
+        }
+        playback = cut.fetch_playback(meta)
+        self.assertTrue(playback.get("liveRewind"))
+        sources = cut.pick_video_sources(playback)
+        self.assertEqual([(s["kind"], s["height"]) for s in sources], [("hls", 1080)])
+        self.assertTrue(sources[0]["url"].startswith("https://cdn.example/live_rewind/vod_playlist.m3u8"))
+
+    def test_fetch_playback_raises_not_ready_without_any_playback_info(self):
+        with self.assertRaises(cut.PlaybackNotReady):
+            cut.fetch_playback({"videoId": "vid", "inKey": None})
+        with self.assertRaises(cut.PlaybackNotReady):
+            cut.fetch_playback({"videoId": "vid", "liveRewindPlaybackJson": "not json"})
+
+    def test_rewrite_playlist_picks_highest_master_variant(self):
+        master = (
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720\nlow/master.m3u8\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\nhigh/master.m3u8?tok=1\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nmid/master.m3u8\n"
+        )
+        media = b"#EXTM3U\n#EXTINF:4,\nseg1.m4v\n#EXTINF:4,\nseg2.m4v\n"
+        seen = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            seen.append(url)
+            if url.startswith("https://cdn.example/master.m3u8"):
+                return 200, master, {}
+            if url.startswith("https://cdn.example/high/master.m3u8"):
+                return 200, media, {}
+            return 404, b"", {}
+
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "p.m3u8")
+            cut.rewrite_playlist("https://cdn.example/master.m3u8?hdnts=abc", dest, http=fake_http)
+            text = Path(dest).read_text(encoding="utf-8")
+        self.assertIn("https://cdn.example/high/master.m3u8?tok=1", seen)
+        self.assertIn("https://cdn.example/high/seg1.m4v?tok=1", text)
+
     def test_extract_job_falls_back_to_next_source(self):
         with tempfile.TemporaryDirectory() as d:
             attempts = []
@@ -400,6 +456,40 @@ class RunFlowTests(unittest.TestCase):
             out = cut.run(self._env(DRY_RUN="true"), runner=self._fake_runner, http=lambda *a, **k: (500, b"", {}), dm_sender=lambda *a: False)
         self.assertEqual(out["dry_run"], True)
         self.assertEqual(out["extracted"], 2)
+
+    def test_run_waits_for_playback_info_then_continues(self):
+        meta = {"videoNo": 16786431, "duration": 683, "videoTitle": "FANFARE"}
+        calls = {"playback": 0, "meta": 0}
+
+        def fake_meta(video_no):
+            calls["meta"] += 1
+            return dict(meta)
+
+        def fake_playback(m):
+            calls["playback"] += 1
+            if calls["playback"] == 1:
+                raise cut.PlaybackNotReady("다시보기 재생 정보가 없어요.")
+            return playback_json()
+
+        with mock.patch.object(cut, "fetch_video_meta", side_effect=fake_meta), \
+             mock.patch.object(cut, "fetch_playback", side_effect=fake_playback), \
+             mock.patch.object(cut.time, "sleep") as sleep_mock:
+            out = cut.run(
+                self._env(DRY_RUN="true", PLAYBACK_WAIT_SECONDS="60"),
+                runner=self._fake_runner,
+                http=lambda *a, **k: (500, b"", {}),
+                dm_sender=lambda *a: False,
+            )
+        self.assertEqual(out["extracted"], 2)
+        sleep_mock.assert_called_once_with(cut.PLAYBACK_POLL_SECONDS)
+        self.assertEqual(calls["meta"], 2)
+
+    def test_run_gives_up_when_playback_wait_is_zero(self):
+        meta = {"videoNo": 16786431, "duration": 683}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", side_effect=cut.PlaybackNotReady("다시보기 재생 정보가 없어요.")):
+            with self.assertRaises(cut.PlaybackNotReady):
+                cut.run(self._env(DRY_RUN="true", PLAYBACK_WAIT_SECONDS="0"), runner=self._fake_runner, http=lambda *a, **k: (500, b"", {}), dm_sender=lambda *a: False)
 
     def test_run_reports_failure_in_dm(self):
         dm_calls = []

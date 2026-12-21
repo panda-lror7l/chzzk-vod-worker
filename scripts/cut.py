@@ -15,6 +15,7 @@ GitHub Actions `.github/workflows/cut.yml` (workflow_dispatch) 에서 돈다.
   GOOGLE_DRIVE_REFRESH_TOKEN          기본 드라이브(yongjiarc@gmail.com)
   GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP   예비 드라이브(tabilove.0907.bboong@gmail.com)
   DRY_RUN=1           추출만 하고 업로드·DM 은 하지 않음
+  PLAYBACK_WAIT_SECONDS  재생 정보가 아직 없을 때 기다리며 다시 확인할 최대 시간(초, 기본 600)
 """
 
 import json
@@ -42,14 +43,27 @@ USER_AGENT = (
 UPLOAD_CHUNK = 8 * 1024 * 1024
 QUOTA_MARGIN = 200 * 1024 * 1024
 MAX_JOBS = 12
+PLAYBACK_POLL_SECONDS = 15
+DEFAULT_PLAYBACK_WAIT = 600
 
 
 class CutError(Exception):
     pass
 
 
+class PlaybackNotReady(CutError):
+    """방종 직후 인코딩이 끝나지 않아 재생 정보가 아직 없을 때."""
+
+
 def env(name, default=""):
     return str(os.environ.get(name) or default).strip()
+
+
+def parse_int(value, default=0):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 def log(msg):
@@ -127,22 +141,65 @@ def fetch_video_meta(video_no):
     raise CutError(f"치지직에서 다시보기 {video_no} 정보를 불러오지 못했어요.")
 
 
-def fetch_playback(meta):
-    video_id = meta.get("videoId")
-    in_key = meta.get("inKey")
-    if not video_id or not in_key:
-        raise CutError("다시보기 재생 정보가 없어요.")
-    status, body, _ = http_request(
-        NAVER_PLAYBACK.format(video_id=video_id, in_key=in_key),
-        headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"},
-        timeout=30,
-    )
-    if status != 200:
-        raise CutError("다시보기 재생 정보를 불러오지 못했어요.")
-    data = parse_json(body)
+def live_rewind_playback(meta):
+    """방종 직후(vodStatus UPLOAD · playbackType LIVE_REWIND)에는 inKey 대신
+    liveRewindPlaybackJson 의 HLS(라이브 되감기)로 바로 재생할 수 있다.
+    neonplayer playback 과 같은 모양(period/adaptationSet/representation)으로 바꿔 돌려준다."""
+    raw = meta.get("liveRewindPlaybackJson")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return None
     if not isinstance(data, dict):
-        raise CutError("다시보기 재생 정보 형식이 달라요.")
-    return data
+        return None
+    reps = []
+    for media in data.get("media") or []:
+        if not isinstance(media, dict):
+            continue
+        if str(media.get("protocol") or "").upper() != "HLS":
+            continue
+        path = str(media.get("path") or "").strip()
+        if not path:
+            continue
+        height = 0
+        for track in media.get("encodingTrack") or []:
+            if not isinstance(track, dict):
+                continue
+            height = max(height, parse_int(track.get("videoHeight"), 0))
+        reps.append(
+            {
+                "height": height,
+                "otherAttributes": {"m3u": path},
+                "any": [{"kind": "qualityId", "value": f"{height}P" if height else ""}],
+            }
+        )
+    if not reps:
+        return None
+    reps.sort(key=lambda r: -parse_int(r.get("height"), 0))
+    return {"period": [{"adaptationSet": [{"mimeType": "video/mp2t", "representation": reps}]}], "liveRewind": True}
+
+
+def fetch_playback(meta):
+    video_id = str(meta.get("videoId") or "").strip()
+    in_key = str(meta.get("inKey") or "").strip()
+    if video_id and in_key:
+        status, body, _ = http_request(
+            NAVER_PLAYBACK.format(video_id=video_id, in_key=in_key),
+            headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"},
+            timeout=30,
+        )
+        if status != 200:
+            raise CutError("다시보기 재생 정보를 불러오지 못했어요.")
+        data = parse_json(body)
+        if not isinstance(data, dict):
+            raise CutError("다시보기 재생 정보 형식이 달라요.")
+        return data
+    fallback = live_rewind_playback(meta)
+    if fallback:
+        return fallback
+    raise PlaybackNotReady("다시보기 재생 정보가 없어요.")
 
 
 def _quality_height(rep, quality=""):
@@ -191,14 +248,50 @@ def pick_video_sources(playback):
     return out
 
 
-def rewrite_playlist(url, dest_path, http=http_request):
-    """HLS m3u8 의 상대 경로를 절대 주소로 바꿔 로컬 파일로 저장한다(서명 query 유지)."""
+def pick_master_variant(text, url):
+    """마스터 m3u8 이면 가장 높은 화질(RESOLUTION·BANDWIDTH) 변형의 주소를 돌려준다. 미디어 목록이면 None."""
+    lines = [line.strip() for line in text.splitlines()]
+    base = url.split("?", 1)[0]
+    best_key, best_url = None, None
+    for i, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        uri = ""
+        for nxt in lines[i + 1:]:
+            if not nxt:
+                continue
+            if nxt.startswith("#"):
+                break
+            uri = nxt
+            break
+        if not uri:
+            continue
+        res = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+        band = re.search(r"BANDWIDTH=(\d+)", line)
+        key = (
+            int(res.group(2)) if res else 0,
+            int(res.group(1)) if res else 0,
+            int(band.group(1)) if band else 0,
+        )
+        if best_key is None or key > best_key:
+            best_key, best_url = key, urllib.parse.urljoin(base, uri)
+    return best_url
+
+
+def rewrite_playlist(url, dest_path, http=http_request, _depth=0):
+    """HLS m3u8 의 상대 경로를 절대 주소로 바꿔 로컬 파일로 저장한다(서명 query 유지).
+    마스터 목록이면 가장 높은 화질의 변형 목록을 골라 다시 쓴다."""
     status, body, _ = http(
         url, headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"}, timeout=30
     )
     if status != 200:
         raise CutError("HLS 재생 목록을 불러오지 못했어요.")
     text = body.decode("utf-8", "replace")
+    if _depth < 2:
+        variant = pick_master_variant(text, url)
+        if variant:
+            rewrite_playlist(variant, dest_path, http=http, _depth=_depth + 1)
+            return
     base = url.split("?", 1)[0]
     query = url.split("?", 1)[1] if "?" in url else ""
     out = []
@@ -627,6 +720,22 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
         raise CutError("영상 번호가 올바르지 않아요.")
 
     meta = fetch_video_meta(video_no)
+    wait_seconds = max(0, parse_int(env_obj.get("PLAYBACK_WAIT_SECONDS"), DEFAULT_PLAYBACK_WAIT))
+    max_waits = wait_seconds // PLAYBACK_POLL_SECONDS
+    playback = None
+    for attempt in range(max_waits + 1):
+        try:
+            playback = fetch_playback(meta)
+            break
+        except PlaybackNotReady:
+            if attempt >= max_waits:
+                raise
+            log(f"다시보기 재생 정보가 아직 없어요 — {PLAYBACK_POLL_SECONDS}초 뒤에 다시 확인할게요.")
+            time.sleep(PLAYBACK_POLL_SECONDS)
+            meta = fetch_video_meta(video_no)
+    if isinstance(playback, dict) and playback.get("liveRewind"):
+        log("라이브 되감기(LIVE_REWIND) 목록으로 추출해요 — 다시보기 인코딩 전이에요.")
+
     duration = int(meta.get("duration") or 0)
     video_title = video_title or str(meta.get("videoTitle") or "").strip()
     job_list = parse_jobs(env_obj.get("JOBS_JSON") or "", duration)
@@ -634,7 +743,6 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
         job["filename"] = job_filename(member_name, broadcast_date, job)
     log(f"영상 {video_no} ({fmt_duration(duration)}) · 작업 {len(job_list)}개 · {', '.join(j['filename'] for j in job_list)}")
 
-    playback = fetch_playback(meta)
     sources = pick_video_sources(playback)
     if not sources:
         raise CutError("다시보기 영상 스트림을 찾지 못했어요.")

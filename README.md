@@ -45,6 +45,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 - 기본 드라이브: `yongjiarc@gmail.com` → 남은 용량이 부족(파일 합계 + 200MB 여유)하면 자동으로 예비 `tabilove.0907.bboong@gmail.com` 으로 전환합니다.
 - 파일은 드라이브의 `치지직 방종녹화` 폴더에 올라갑니다.
 - `scripts/cut.py` 가 `video/mp4` progressive 스트림(오디오 포함) 중 가장 높은 화질을 골라 `ffmpeg -ss … -t … -i … -c copy` 로 재인코딩 없이 자릅니다. mp4 가 없으면 HLS 로 폴백합니다.
+- 방종 직후 인코딩이 끝나기 전(`vodStatus: UPLOAD`, `inKey` 없음)에는 `liveRewindPlaybackJson` 의 라이브 되감기 HLS 에서 가장 높은 화질(마스터 목록의 1080p 변형)로 바로 자릅니다. 둘 다 아직 없으면 15초 간격으로 최대 `PLAYBACK_WAIT_SECONDS`(기본 600초) 동안 다시 확인합니다.
 
 ### 필요한 Secrets
 
