@@ -518,9 +518,20 @@ def pick_drive_account(env_obj, needed_bytes, http=http_request, token_getter=go
     raise CutError("드라이브에 올릴 공간이 없어요 — " + "; ".join(errors))
 
 
-def ensure_folder(access_token, name=DRIVE_FOLDER_NAME, http=http_request):
+def _drive_query_escape(value):
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def member_folder_name(value, max_len=80):
+    """멤버 이름을 드라이브 하위 폴더 이름으로 안전하게 정리한다. 비면 "" (상위 폴더에 저장)."""
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", str(value or ""))
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s[:max_len].strip(" .")
+
+
+def find_folder(access_token, name, parent_id="root", http=http_request):
     query = urllib.parse.quote(
-        f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false and 'root' in parents"
+        f"name = '{_drive_query_escape(name)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false and '{_drive_query_escape(parent_id)}' in parents"
     )
     status, body, _ = http(
         f"{DRIVE_API}/files?q={query}&fields=files(id,name)&pageSize=5",
@@ -532,7 +543,11 @@ def ensure_folder(access_token, name=DRIVE_FOLDER_NAME, http=http_request):
         files = parsed.get("files") or []
         if files and files[0].get("id"):
             return str(files[0]["id"])
-    metadata = json.dumps({"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": ["root"]}).encode("utf-8")
+    return ""
+
+
+def create_folder(access_token, name, parent_id="root", http=http_request):
+    metadata = json.dumps({"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]}).encode("utf-8")
     status, body, _ = http(
         f"{DRIVE_API}/files?fields=id,name",
         method="POST",
@@ -544,6 +559,22 @@ def ensure_folder(access_token, name=DRIVE_FOLDER_NAME, http=http_request):
     if status in (200, 201) and isinstance(parsed, dict) and parsed.get("id"):
         return str(parsed["id"])
     raise CutError("드라이브에 저장 폴더를 만들지 못했어요.")
+
+
+def ensure_folder(access_token, name=DRIVE_FOLDER_NAME, parent_id="root", http=http_request):
+    existing = find_folder(access_token, name, parent_id=parent_id, http=http)
+    if existing:
+        return existing
+    return create_folder(access_token, name, parent_id=parent_id, http=http)
+
+
+def ensure_member_folder(access_token, root_folder_id, member_name, http=http_request):
+    """멤버 이름이 있으면 상위 폴더 아래에 멤버별 하위 폴더를 찾거나 만들어 그 id 를 돌려준다.
+    멤버 이름이 없으면 상위 폴더 id 를 그대로 돌려준다."""
+    name = member_folder_name(member_name)
+    if not name:
+        return root_folder_id
+    return ensure_folder(access_token, name=name, parent_id=root_folder_id, http=http)
 
 
 def upload_file_resumable(access_token, file_path, name, folder_id=None, http=http_request, chunk_size=UPLOAD_CHUNK):
@@ -764,7 +795,10 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
         total_bytes = sum(os.path.getsize(path) for _, path, _ in extracted)
         account = pick_drive_account(env_obj, total_bytes, http=http, token_getter=token_getter, quota_getter=quota_getter)
         log(f"드라이브 계정 {account['kind']} · {account['email']} · 남은 {account['quota']['free'] / (1024 ** 3):.2f}GB · 올릴 {total_bytes / (1024 ** 2):.1f}MB")
-        folder_id = ensure_folder(account["token"], http=http)
+        root_folder_id = ensure_folder(account["token"], http=http)
+        folder_id = ensure_member_folder(account["token"], root_folder_id, member_name, http=http)
+        folder_label = member_folder_name(member_name)
+        log(f"저장 폴더: {DRIVE_FOLDER_NAME} / {folder_label}" if folder_label else f"저장 폴더: {DRIVE_FOLDER_NAME}")
 
         for job, path, source in extracted:
             try:

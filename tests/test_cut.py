@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -335,6 +336,59 @@ class DriveTests(unittest.TestCase):
 
         self.assertEqual(cut.ensure_folder("tok", http=created), "fold2")
 
+    def test_member_folder_name_normalizes_and_handles_blank(self):
+        self.assertEqual(cut.member_folder_name("아라하시 타비"), "아라하시 타비")
+        self.assertEqual(cut.member_folder_name("  아오쿠모 린  "), "아오쿠모 린")
+        self.assertEqual(cut.member_folder_name('a/b:c*?"<>|\\d'), "a b c d")
+        self.assertEqual(cut.member_folder_name("아카네\n리제"), "아카네 리제")
+        self.assertEqual(cut.member_folder_name(""), "")
+        self.assertEqual(cut.member_folder_name("   "), "")
+        self.assertEqual(cut.member_folder_name(" .. "), "")
+        self.assertEqual(cut.member_folder_name(None), "")
+        self.assertEqual(cut.member_folder_name(" / "), "")
+        self.assertLessEqual(len(cut.member_folder_name("가" * 200)), 80)
+
+    def test_ensure_member_folder_reuses_or_creates_under_root(self):
+        calls = []
+
+        def existing(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append((method, url, data))
+            return 200, json.dumps({"files": [{"id": "mem1", "name": "아라하시 타비"}]}).encode(), {}
+
+        self.assertEqual(cut.ensure_member_folder("tok", "root1", "아라하시 타비", http=existing), "mem1")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "GET")
+        decoded = urllib.parse.unquote(calls[0][1])
+        self.assertIn("name = '아라하시 타비'", decoded)
+        self.assertIn("'root1' in parents", decoded)
+
+        created_calls = []
+
+        def created(url, method="GET", headers=None, data=None, timeout=60):
+            created_calls.append((method, url, data))
+            if method == "GET":
+                self.assertIn("'root1' in parents", urllib.parse.unquote(url))
+                return 200, json.dumps({"files": []}).encode(), {}
+            body = json.loads(data.decode())
+            self.assertEqual(body["name"], "아라하시 타비")
+            self.assertEqual(body["parents"], ["root1"])
+            self.assertEqual(body["mimeType"], "application/vnd.google-apps.folder")
+            return 200, json.dumps({"id": "mem2"}).encode(), {}
+
+        self.assertEqual(cut.ensure_member_folder("tok", "root1", "아라하시 타비", http=created), "mem2")
+        self.assertEqual([c[0] for c in created_calls], ["GET", "POST"])
+
+    def test_ensure_member_folder_falls_back_to_root_without_name(self):
+        calls = []
+
+        def boom(*args, **kwargs):
+            calls.append(args)
+            return 500, b"", {}
+
+        self.assertEqual(cut.ensure_member_folder("tok", "root1", "", http=boom), "root1")
+        self.assertEqual(cut.ensure_member_folder("tok", "root1", "  /  ", http=boom), "root1")
+        self.assertEqual(calls, [])
+
 
 class DmTests(unittest.TestCase):
     def test_build_dm_payload_links_and_ranges(self):
@@ -448,6 +502,120 @@ class RunFlowTests(unittest.TestCase):
         self.assertIn("마지막 10분", text)
         self.assertIn("00:02:30 기준 직전 120초", text)
         self.assertIn("drive.google.com/file/d/f1/view", text)
+
+    def test_run_uploads_into_member_subfolder(self):
+        upload_meta = []
+        dm_calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if "about?" in url:
+                return 200, json.dumps({"storageQuota": {"limit": str(15 * 1024**3), "usage": "0"}, "user": {"emailAddress": "yongjiarc@gmail.com"}}).encode(), {}
+            if "uploadType=resumable" in url:
+                upload_meta.append(((headers or {}).get("Authorization", ""), json.loads(data.decode())))
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            if url == "https://upload.example/s1":
+                body = json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode()
+                return 200, body, {}
+            if method == "GET" and "/files?q=" in url:
+                q = urllib.parse.unquote(url)
+                if cut.DRIVE_FOLDER_NAME in q and "'root' in parents" in q:
+                    return 200, json.dumps({"files": [{"id": "rootFolder", "name": cut.DRIVE_FOLDER_NAME}]}).encode(), {}
+                if "name = '아라하시 타비'" in q and "'rootFolder' in parents" in q:
+                    return 200, json.dumps({"files": [{"id": "memberFolder", "name": "아라하시 타비"}]}).encode(), {}
+            return 500, b"", {}
+
+        meta = {"videoNo": 16778353, "videoTitle": "FANFARE", "duration": 683, "videoId": "vid", "inKey": "key"}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value=playback_json()):
+            out = cut.run(
+                self._env(),
+                runner=self._fake_runner,
+                http=fake_http,
+                token_getter=lambda *a, **k: "tok-primary",
+                quota_getter=lambda *a, **k: {"email": "yongjiarc@gmail.com", "limit": 1, "usage": 0, "free": 15 * 1024**3},
+                dm_sender=lambda t, u, p: dm_calls.append(p) or True,
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        self.assertEqual(len(upload_meta), 2)
+        for auth, metadata in upload_meta:
+            self.assertEqual(auth, "Bearer tok-primary")
+            self.assertEqual(metadata["parents"], ["memberFolder"])
+        self.assertIn("yongjiarc@gmail.com", dm_calls[0]["embeds"][0]["description"])
+
+    def test_run_without_member_name_uploads_to_root_folder(self):
+        upload_meta = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if "uploadType=resumable" in url:
+                upload_meta.append(json.loads(data.decode()))
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            if url == "https://upload.example/s1":
+                return 200, json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode(), {}
+            if method == "GET" and "/files?q=" in url:
+                q = urllib.parse.unquote(url)
+                self.assertIn("'root' in parents", q)
+                return 200, json.dumps({"files": [{"id": "rootFolder"}]}).encode(), {}
+            return 500, b"", {}
+
+        meta = {"videoNo": 16778353, "videoTitle": "FANFARE", "duration": 683, "videoId": "vid", "inKey": "key"}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value=playback_json()):
+            out = cut.run(
+                self._env(MEMBER_NAME=""),
+                runner=self._fake_runner,
+                http=fake_http,
+                token_getter=lambda *a, **k: "tok-primary",
+                quota_getter=lambda *a, **k: {"email": "yongjiarc@gmail.com", "limit": 1, "usage": 0, "free": 15 * 1024**3},
+                dm_sender=lambda *a, **k: True,
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(upload_meta), 2)
+        for metadata in upload_meta:
+            self.assertEqual(metadata["parents"], ["rootFolder"])
+
+    def test_run_backup_drive_also_uses_member_subfolder(self):
+        upload_meta = []
+        folder_auths = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            auth = (headers or {}).get("Authorization", "")
+            if "uploadType=resumable" in url:
+                upload_meta.append((auth, json.loads(data.decode())))
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            if url == "https://upload.example/s1":
+                return 200, json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode(), {}
+            if method == "GET" and "/files?q=" in url:
+                folder_auths.append(auth)
+                q = urllib.parse.unquote(url)
+                if "mimeType = 'application/vnd.google-apps.folder'" in q:
+                    if "'root' in parents" in q:
+                        return 200, json.dumps({"files": [{"id": "rootFolder"}]}).encode(), {}
+                    return 200, json.dumps({"files": [{"id": "memberFolder"}]}).encode(), {}
+            return 500, b"", {}
+
+        def quota_getter(token, http=None):
+            if token == "tok-primary":
+                return {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 15 * 1024**3 - 10 * 1024**2, "free": 10 * 1024**2}
+            return {"email": "tabilove.0907.bboong@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3}
+
+        meta = {"videoNo": 16778353, "videoTitle": "FANFARE", "duration": 683, "videoId": "vid", "inKey": "key"}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value=playback_json()):
+            out = cut.run(
+                self._env(),
+                runner=self._fake_runner,
+                http=fake_http,
+                token_getter=lambda cid, sec, refresh, http=None: "tok-primary" if refresh == "r1" else "tok-backup",
+                quota_getter=quota_getter,
+                dm_sender=lambda *a, **k: True,
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        self.assertEqual([c[0] for c in upload_meta], ["Bearer tok-backup", "Bearer tok-backup"])
+        self.assertEqual([m["parents"] for _, m in upload_meta], [["memberFolder"], ["memberFolder"]])
+        self.assertTrue(folder_auths)
+        self.assertTrue(all(a == "Bearer tok-backup" for a in folder_auths))
 
     def test_run_dry_run_skips_upload(self):
         meta = {"duration": 683}
