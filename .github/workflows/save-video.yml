@@ -1,0 +1,64 @@
+name: save-video
+
+# X(트위터) 게시물 영상을 최고 화질로 내려받아 구글 드라이브 최상단 X 폴더에 저장한다.
+# 개인 봇(tabi-my-bot)의 /영상저장 이 이 워크플로를 부른다.
+#   · fxtwitter API 로 게시물을 읽어 mp4(없으면 m3u8 → ffmpeg)로 내려받고
+#   · 구글 드라이브 yongjiarc@gmail.com → 예비 tabilove.0907.bboong@gmail.com 순으로 용량을 보고 올린 뒤
+#   · 지용님 디스코드 DM 으로 파일명·화질·용량·링크를 보낸다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "X(트위터) 게시물 주소"
+        required: true
+        type: string
+      name:
+        description: "저장할 파일 이름 (선택 — 생략하면 자동)"
+        required: false
+        type: string
+        default: ""
+      folder:
+        description: "드라이브 최상단 폴더 이름 (기본 X)"
+        required: false
+        type: string
+        default: "X"
+      discord_user_id:
+        description: "DM 으로 결과를 받을 디스코드 사용자 ID"
+        required: false
+        type: string
+        default: "940763046463291472"
+      dry_run:
+        description: "다운로드·검증만 하고 드라이브 업로드·DM 은 건너뛰기"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: save-video
+  cancel-in-progress: false
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Save X video to Drive
+        env:
+          URL: ${{ inputs.url }}
+          FILE_NAME: ${{ inputs.name }}
+          FOLDER: ${{ inputs.folder }}
+          DISCORD_USER_ID: ${{ inputs.discord_user_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+        run: python3 scripts/save_video.py
