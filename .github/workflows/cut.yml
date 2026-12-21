@@ -1,0 +1,80 @@
+name: cut
+
+# 방종녹화 · 120초 클립 자동 컷 — 개인 봇(tabi-my-bot)의 /방종녹화 와 클립 채널 이름 입력이
+# 다시보기(VOD)가 올라오면 이 워크플로를 부른다.
+#   · 마지막 10분 / 시점 직전 120초를 1080p(가능한 최고 화질) mp4 로 추출해 구글 드라이브에 올리고
+#   · 지용님 디스코드 DM 으로 파일명·드라이브 링크·구간을 보낸다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_no:
+        description: "치지직 영상 번호"
+        required: true
+        type: string
+      member_id:
+        description: "멤버 id (tabi 등)"
+        required: false
+        type: string
+        default: ""
+      member_name:
+        description: "멤버 이름"
+        required: false
+        type: string
+        default: ""
+      video_title:
+        description: "다시보기 제목"
+        required: false
+        type: string
+        default: ""
+      broadcast_date:
+        description: "방송 날짜 KST (YYYY-MM-DD)"
+        required: false
+        type: string
+        default: ""
+      jobs:
+        description: '추출 구간 JSON [{"kind":"last10","start":초,"duration":초}]'
+        required: true
+        type: string
+      discord_user_id:
+        description: "DM 으로 결과를 받을 디스코드 사용자 ID"
+        required: false
+        type: string
+        default: "940763046463291472"
+      dry_run:
+        description: "추출만 하고 드라이브 업로드·DM 은 건너뛰기"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cut-${{ inputs.video_no }}
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Cut and upload
+        env:
+          VIDEO_NO: ${{ inputs.video_no }}
+          MEMBER_ID: ${{ inputs.member_id }}
+          MEMBER_NAME: ${{ inputs.member_name }}
+          VIDEO_TITLE: ${{ inputs.video_title }}
+          BROADCAST_DATE: ${{ inputs.broadcast_date }}
+          JOBS_JSON: ${{ inputs.jobs }}
+          DISCORD_USER_ID: ${{ inputs.discord_user_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+        run: python3 scripts/cut.py
