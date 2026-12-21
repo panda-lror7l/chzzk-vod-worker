@@ -1,0 +1,415 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import cut  # noqa: E402
+
+
+def playback_json(mp4_heights=(1080, 720, 144), hls_heights=(1080, 720)):
+    def rep(height, base="", m3u=""):
+        return {
+            "width": int(height * 16 / 9),
+            "height": height,
+            "baseURL": [{"value": base}] if base else [],
+            "otherAttributes": {"m3u": m3u} if m3u else {},
+            "any": [{"kind": "qualityId", "value": f"{height}P_1920_8000_192"}],
+        }
+
+    return {
+        "period": [
+            {
+                "adaptationSet": [
+                    {
+                        "mimeType": "video/mp4",
+                        "representation": [rep(h, base=f"https://cdn.example/{h}.mp4?sig=1") for h in mp4_heights],
+                    },
+                    {
+                        "mimeType": "video/mp2t",
+                        "representation": [rep(h, m3u=f"https://cdn.example/{h}.m3u8?sig=2") for h in hls_heights],
+                    },
+                    {
+                        "mimeType": "audio/mp4",
+                        "representation": [{"otherAttributes": {"m3u": "https://cdn.example/audio.m3u8"}, "baseURL": [{"value": "https://cdn.example/audio.m4a"}]}],
+                    },
+                ]
+            }
+        ]
+    }
+
+
+class UrlAndFilenameTests(unittest.TestCase):
+    def test_fmt_ts_and_duration(self):
+        self.assertEqual(cut.fmt_ts(0), "00:00:00")
+        self.assertEqual(cut.fmt_ts(3725), "01:02:05")
+        self.assertEqual(cut.fmt_duration(600), "10분")
+        self.assertEqual(cut.fmt_duration(3720), "1시간 2분")
+        self.assertEqual(cut.fmt_duration(0), "0초")
+
+    def test_job_filename_and_range(self):
+        last = {"kind": "last10", "start": 3120, "duration": 600}
+        self.assertEqual(cut.job_filename("아라하시 타비", "2026-12-21", last), "아라하시 타비 2026-12-21 마지막10분 00-52-00~01-02-00.mp4")
+        self.assertEqual(cut.job_range_text(last), "00:52:00 ~ 01:02:00 (마지막 10분)")
+        clip = {"kind": "clip", "start": 30, "duration": 120, "pointTime": "00:02:30"}
+        self.assertEqual(cut.job_filename("아라하시 타비", "2026-12-21", clip), "아라하시 타비 2026-12-21 클립 00-00-30~00-02-30.mp4")
+        self.assertIn("00:02:30 기준 직전 120초", cut.job_range_text(clip))
+        self.assertEqual(cut.job_filename('a/b:c*?"<>|', "2026-12-21", clip).count("/"), 0)
+
+    def test_parse_jobs_validates_and_clamps(self):
+        jobs = cut.parse_jobs(
+            json.dumps(
+                [
+                    {"kind": "last10", "start": 3120, "duration": 600},
+                    {"kind": "clip", "start": 30, "duration": 120, "pointTime": "00:02:30", "label": "장면"},
+                    {"kind": "weird", "start": 0, "duration": 0},
+                    "bad",
+                ]
+            ),
+            3720,
+        )
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[1]["pointTime"], "00:02:30")
+        self.assertEqual(jobs[1]["label"], "장면")
+
+        clamped = cut.parse_jobs(json.dumps([{"kind": "clip", "start": 500, "duration": 120}]), 550)
+        self.assertEqual(clamped, [{"kind": "clip", "start": 500, "duration": 50}])
+        with self.assertRaises(cut.CutError):
+            cut.parse_jobs(json.dumps([{"start": 999, "duration": 60}]), 500)
+
+        with self.assertRaises(cut.CutError):
+            cut.parse_jobs("not json", 100)
+        with self.assertRaises(cut.CutError):
+            cut.parse_jobs("[]", 100)
+        with self.assertRaises(cut.CutError):
+            cut.parse_jobs(json.dumps([{"start": 500, "duration": 60}]), 500)
+
+
+class SourceTests(unittest.TestCase):
+    def test_pick_video_sources_picks_highest_mp4_first(self):
+        sources = cut.pick_video_sources(playback_json())
+        self.assertEqual(sources[0]["kind"], "mp4")
+        self.assertEqual(sources[0]["height"], 1080)
+        self.assertTrue(sources[0]["url"].startswith("https://cdn.example/1080.mp4"))
+        heights = [s["height"] for s in sources]
+        self.assertEqual(heights, sorted(heights, reverse=True))
+        self.assertEqual([(s["kind"], s["height"]) for s in sources], [("mp4", 1080), ("hls", 1080), ("mp4", 720), ("hls", 720), ("mp4", 144)])
+
+    def test_pick_video_sources_falls_back_to_hls_and_ignores_audio(self):
+        sources = cut.pick_video_sources(playback_json(mp4_heights=(), hls_heights=(720, 1080)))
+        self.assertEqual([(s["kind"], s["height"]) for s in sources], [("hls", 1080), ("hls", 720)])
+        self.assertTrue(all("audio" not in s["url"] for s in sources))
+
+    def test_rewrite_playlist_keeps_query(self):
+        m3u = b"#EXTM3U\n#EXTINF:4,\nseg1.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nseg2.ts\n"
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            return 200, m3u, {}
+
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "p.m3u8")
+            cut.rewrite_playlist("https://cdn.example/hls/vid.m3u8?sig=abc", dest, http=fake_http)
+            text = Path(dest).read_text(encoding="utf-8")
+        self.assertIn("https://cdn.example/hls/seg1.ts?sig=abc", text)
+        self.assertIn('URI="https://cdn.example/hls/key.bin?sig=abc"', text)
+        self.assertIn("https://cdn.example/hls/seg2.ts?sig=abc", text)
+
+    def test_ffmpeg_command_mp4_and_hls(self):
+        mp4 = cut.ffmpeg_command({"kind": "mp4", "url": "https://cdn.example/v.mp4"}, 30, 120, "/tmp/out.mp4")
+        self.assertIn("-ss", mp4)
+        self.assertEqual(mp4[mp4.index("-ss") + 1], "30")
+        self.assertEqual(mp4[mp4.index("-t") + 1], "120")
+        self.assertIn("copy", mp4)
+        self.assertIn("-movflags", mp4)
+        self.assertEqual(mp4[mp4.index("-map") + 1], "0:v:0")
+        hls = cut.ffmpeg_command({"kind": "hls", "url": "https://cdn.example/v.m3u8"}, 0, 60, "/tmp/out.mp4", "/tmp/p.m3u8")
+        self.assertIn("file,http,https,tcp,tls,crypto", hls)
+        self.assertEqual(hls[hls.index("-i") + 1], "/tmp/p.m3u8")
+
+    def test_extract_job_falls_back_to_next_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            attempts = []
+
+            def runner(cmd, **kwargs):
+                attempts.append(cmd)
+                out = cmd[-1]
+                if len(attempts) == 1:
+                    return subprocess.CompletedProcess(cmd, 1)
+                Path(out).write_bytes(b"x" * 5000)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            sources = [
+                {"kind": "mp4", "url": "https://cdn.example/1080.mp4", "height": 1080, "quality": "1080P"},
+                {"kind": "mp4", "url": "https://cdn.example/720.mp4", "height": 720, "quality": "720P"},
+            ]
+            job = {"kind": "clip", "start": 10, "duration": 30, "filename": "out.mp4"}
+            path, used = cut.extract_job({}, job, d, sources=sources, runner=runner)
+            self.assertEqual(used["height"], 720)
+            self.assertTrue(path.endswith("out.mp4"))
+            self.assertEqual(len(attempts), 2)
+
+            def always_fail(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 1)
+
+            with self.assertRaises(cut.CutError):
+                cut.extract_job({}, job, d, sources=sources, runner=always_fail)
+
+
+class DriveTests(unittest.TestCase):
+    def test_pick_drive_account_prefers_primary_then_backup(self):
+        env_obj = {
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_REFRESH_TOKEN": "r1",
+            "GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP": "r2",
+        }
+        quotas = {
+            "tok-primary": {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+            "tok-backup": {"email": "tabilove.0907.bboong@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+        }
+
+        def token_getter(cid, sec, refresh, http=cut.http_request):
+            self.assertEqual((cid, sec), ("cid", "sec"))
+            return {"r1": "tok-primary", "r2": "tok-backup"}.get(refresh)
+
+        def quota_getter(token, http=cut.http_request):
+            return quotas[token]
+
+        picked = cut.pick_drive_account(env_obj, 500 * 1024**2, token_getter=token_getter, quota_getter=quota_getter)
+        self.assertEqual(picked["kind"], "primary")
+        self.assertEqual(picked["email"], "yongjiarc@gmail.com")
+
+        quotas["tok-primary"]["free"] = 100 * 1024**2
+        picked = cut.pick_drive_account(env_obj, 500 * 1024**2, token_getter=token_getter, quota_getter=quota_getter)
+        self.assertEqual(picked["kind"], "backup")
+        self.assertEqual(picked["email"], "tabilove.0907.bboong@gmail.com")
+
+        quotas["tok-backup"]["free"] = 0
+        with self.assertRaises(cut.CutError) as ctx:
+            cut.pick_drive_account(env_obj, 500 * 1024**2, token_getter=token_getter, quota_getter=quota_getter)
+        self.assertIn("공간", str(ctx.exception))
+
+    def test_pick_drive_account_uses_backup_when_primary_token_fails(self):
+        env_obj = {
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_REFRESH_TOKEN": "r1",
+            "GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP": "r2",
+        }
+        picked = cut.pick_drive_account(
+            env_obj,
+            10 * 1024**2,
+            token_getter=lambda cid, sec, refresh, http=None: "tok-backup" if refresh == "r2" else None,
+            quota_getter=lambda token, http=None: {"email": "tabilove.0907.bboong@gmail.com", "limit": 1, "usage": 0, "free": 10 * 1024**3},
+        )
+        self.assertEqual(picked["kind"], "backup")
+
+    def test_google_access_token_posts_refresh_and_masks(self):
+        captured = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            captured.append((url, method, headers, data))
+            return 200, json.dumps({"access_token": "ya29.secret-token", "expires_in": 3600}).encode(), {}
+
+        token = cut.google_access_token("cid", "sec", "refresh-1", http=fake_http)
+        self.assertEqual(token, "ya29.secret-token")
+        url, method, headers, data = captured[0]
+        self.assertEqual(url, cut.OAUTH_TOKEN_URL)
+        self.assertEqual(method, "POST")
+        self.assertIn(b"grant_type=refresh_token", data)
+        self.assertIn(b"refresh_token=refresh-1", data)
+        self.assertEqual(cut.google_access_token("", "sec", "r", http=fake_http), None)
+
+    def test_drive_quota(self):
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            self.assertIn("about?", url)
+            return 200, json.dumps({"storageQuota": {"limit": "16106127360", "usage": "1073741824"}, "user": {"emailAddress": "yongjiarc@gmail.com"}}).encode(), {}
+
+        q = cut.drive_quota("tok", http=fake_http)
+        self.assertEqual(q["email"], "yongjiarc@gmail.com")
+        self.assertEqual(q["free"], 16106127360 - 1073741824)
+
+    def test_resumable_upload_chunks(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.mp4"
+            f.write_bytes(b"a" * (cut.UPLOAD_CHUNK + 1000))
+            calls = []
+
+            def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+                calls.append({"url": url, "method": method, "headers": dict(headers or {}), "len": len(data or b"")})
+                if method == "POST" and "uploadType=resumable" in url:
+                    return 200, b"", {"Location": "https://upload.example/session/1"}
+                if method == "PUT":
+                    rng = headers.get("Content-Range", "")
+                    if rng.startswith("bytes ") and rng.endswith(f"/{f.stat().st_size}") and not rng.endswith(f"-{f.stat().st_size - 1}/{f.stat().st_size}"):
+                        return 308, b"", {}
+                    return 200, json.dumps({"id": "file123", "name": "a.mp4", "webViewLink": "https://drive.google.com/file/d/file123/view", "size": str(f.stat().st_size)}).encode(), {}
+                return 500, b"", {}
+
+            out = cut.upload_file_resumable("tok", str(f), "a.mp4", folder_id="folder9", http=fake_http)
+            self.assertEqual(out["id"], "file123")
+            self.assertEqual(out["webViewLink"], "https://drive.google.com/file/d/file123/view")
+            self.assertEqual(calls[0]["method"], "POST")
+            self.assertEqual(calls[0]["headers"]["X-Upload-Content-Length"], str(f.stat().st_size))
+            puts = [c for c in calls if c["method"] == "PUT"]
+            self.assertEqual(len(puts), 2)
+            self.assertTrue(puts[0]["headers"]["Content-Range"].startswith(f"bytes 0-{cut.UPLOAD_CHUNK - 1}/"))
+            self.assertTrue(puts[1]["headers"]["Content-Range"].startswith(f"bytes {cut.UPLOAD_CHUNK}-"))
+
+    def test_ensure_folder_reuses_existing_or_creates(self):
+        def existing(url, method="GET", headers=None, data=None, timeout=60):
+            if method == "GET":
+                self.assertIn("folder", url)
+                return 200, json.dumps({"files": [{"id": "fold1", "name": cut.DRIVE_FOLDER_NAME}]}).encode(), {}
+            return 500, b"", {}
+
+        self.assertEqual(cut.ensure_folder("tok", http=existing), "fold1")
+
+        def created(url, method="GET", headers=None, data=None, timeout=60):
+            if method == "GET":
+                return 200, json.dumps({"files": []}).encode(), {}
+            body = json.loads(data.decode())
+            self.assertEqual(body["mimeType"], "application/vnd.google-apps.folder")
+            return 200, json.dumps({"id": "fold2"}).encode(), {}
+
+        self.assertEqual(cut.ensure_folder("tok", http=created), "fold2")
+
+
+class DmTests(unittest.TestCase):
+    def test_build_dm_payload_links_and_ranges(self):
+        payload = cut.build_dm_payload(
+            {
+                "member_name": "아라하시 타비",
+                "video_no": "16778353",
+                "video_title": "✨FANFARE✨",
+                "results": [
+                    {"name": "a.mp4", "link": "https://drive.google.com/file/d/1/view", "range": "00:52:00 ~ 01:02:00 (마지막 10분)", "size": 1},
+                    {"name": "b.mp4", "link": "https://drive.google.com/file/d/2/view", "range": "00:00:30 ~ 00:02:30 (00:02:30 기준 직전 120초)", "size": 1},
+                ],
+                "drive_email": "yongjiarc@gmail.com",
+                "failed": [],
+            }
+        )
+        embed = payload["embeds"][0]
+        self.assertIn("아라하시 타비", embed["title"])
+        self.assertIn("https://chzzk.naver.com/video/16778353", embed["description"])
+        self.assertIn("yongjiarc@gmail.com", embed["description"])
+        self.assertIn("[a.mp4](https://drive.google.com/file/d/1/view)", embed["description"])
+        self.assertIn("마지막 10분", embed["description"])
+        self.assertIn("[b.mp4](https://drive.google.com/file/d/2/view)", embed["description"])
+        self.assertEqual(embed["url"], "https://drive.google.com/file/d/1/view")
+        self.assertEqual(payload["allowed_mentions"], {"parse": []})
+
+    def test_send_dm_opens_channel_then_posts(self):
+        calls = []
+
+        def fake_request(token, method, path, payload):
+            calls.append((token, method, path, payload))
+            if path == "/users/@me/channels":
+                return 200, {"id": "dm-1"}
+            return 200, {"id": "msg-1"}
+
+        ok = cut.send_dm("bot-token", "940763046463291472", {"content": "hi"}, request=fake_request)
+        self.assertTrue(ok)
+        self.assertEqual(calls[0][2], "/users/@me/channels")
+        self.assertEqual(calls[0][3], {"recipient_id": "940763046463291472"})
+        self.assertEqual(calls[1][2], "/channels/dm-1/messages")
+        self.assertFalse(cut.send_dm("", "1", {}, request=fake_request))
+
+    def test_parse_curl_response(self):
+        self.assertEqual(cut.parse_curl_response(b'{"id":"1"}\n200'), (200, {"id": "1"}))
+        self.assertEqual(cut.parse_curl_response(b"Not Found\n404"), (404, {}))
+        self.assertEqual(cut.parse_curl_response(b""), (0, {}))
+
+
+class RunFlowTests(unittest.TestCase):
+    def _env(self, **extra):
+        base = {
+            "VIDEO_NO": "16778353",
+            "MEMBER_ID": "tabi",
+            "MEMBER_NAME": "아라하시 타비",
+            "VIDEO_TITLE": "FANFARE",
+            "BROADCAST_DATE": "2026-12-21",
+            "JOBS_JSON": json.dumps([{"kind": "last10", "start": 83, "duration": 600}, {"kind": "clip", "start": 30, "duration": 120, "pointTime": "00:02:30"}]),
+            "DISCORD_USER_ID": "940763046463291472",
+            "DISCORD_BOT_TOKEN": "bot-token",
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_REFRESH_TOKEN": "r1",
+            "GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP": "r2",
+        }
+        base.update(extra)
+        return base
+
+    def _fake_runner(self, cmd, **kwargs):
+        out = cmd[-1]
+        Path(out).write_bytes(b"v" * 4096)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def test_run_end_to_end_uploads_and_sends_dm(self):
+        dm_calls = []
+        http_calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            http_calls.append((method, url))
+            if "about?" in url:
+                return 200, json.dumps({"storageQuota": {"limit": str(15 * 1024**3), "usage": "0"}, "user": {"emailAddress": "yongjiarc@gmail.com"}}).encode(), {}
+            if "uploadType=resumable" in url:
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            if url == "https://upload.example/s1":
+                body = json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode()
+                return 200, body, {}
+            if method == "GET" and "/files?q=" in url:
+                return 200, json.dumps({"files": [{"id": "foldA", "name": cut.DRIVE_FOLDER_NAME}]}).encode(), {}
+            return 500, b"", {}
+
+        def token_getter(cid, sec, refresh, http=cut.http_request):
+            return "tok-primary"
+
+        def quota_getter(token, http=cut.http_request):
+            return {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3}
+
+        def dm_sender(token, user_id, payload):
+            dm_calls.append((token, user_id, payload))
+            return True
+
+        meta = {"videoNo": 16778353, "videoTitle": "FANFARE", "duration": 683, "videoId": "vid", "inKey": "key"}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value=playback_json()), \
+             mock.patch.object(cut, "ensure_folder", return_value="foldA"):
+            out = cut.run(self._env(), runner=self._fake_runner, http=fake_http, token_getter=token_getter, quota_getter=quota_getter, dm_sender=dm_sender)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        self.assertEqual(len(dm_calls), 1)
+        payload = dm_calls[0][2]
+        text = payload["embeds"][0]["description"]
+        self.assertIn("yongjiarc@gmail.com", text)
+        self.assertIn("마지막 10분", text)
+        self.assertIn("00:02:30 기준 직전 120초", text)
+        self.assertIn("drive.google.com/file/d/f1/view", text)
+
+    def test_run_dry_run_skips_upload(self):
+        meta = {"duration": 683}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value=playback_json()):
+            out = cut.run(self._env(DRY_RUN="true"), runner=self._fake_runner, http=lambda *a, **k: (500, b"", {}), dm_sender=lambda *a: False)
+        self.assertEqual(out["dry_run"], True)
+        self.assertEqual(out["extracted"], 2)
+
+    def test_run_reports_failure_in_dm(self):
+        dm_calls = []
+        meta = {"duration": 683}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value={"period": []}):
+            with self.assertRaises(cut.CutError):
+                cut.run(self._env(), runner=self._fake_runner, http=lambda *a, **k: (500, b"", {}), dm_sender=lambda t, u, p: dm_calls.append(p) or True)
+        # 스트림이 없으면 run 바깥 main() 이 오류 DM 을 보낸다 — 여기서는 예외가 CutError 인지만 확인.
+
+
+if __name__ == "__main__":
+    unittest.main()
