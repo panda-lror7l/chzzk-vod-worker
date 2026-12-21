@@ -892,13 +892,20 @@ def gemini_generate(prompt, api_key):
     return "", ""
 
 
-def groq_generate(prompt, api_key):
+GROQ_SYSTEM_DEFAULT = "너는 치지직 다시보기 방송을 정리해 주는 편집자야. 한국어로 답해."
+GROQ_SYSTEM_CAFE_REVIEW = (
+    "너는 치지직 다시보기를 본 팬이야. 네이버 카페에 올릴 팬 후기를 마크다운 없이 순수 텍스트로 "
+    "자연스럽고 담백하게 써. 딱딱한 AI 말투와 상투적인 문장은 쓰지 마. 한국어로 답해."
+)
+
+
+def groq_generate(prompt, api_key, system=None):
     models = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]
     for model in models:
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": "너는 치지직 다시보기 방송을 정리해 주는 편집자야. 한국어로 답해."},
+                {"role": "system", "content": system or GROQ_SYSTEM_DEFAULT},
                 {"role": "user", "content": prompt[:60000]},
             ],
             "temperature": 0.35,
@@ -1107,7 +1114,7 @@ def build_cafe_review_prompt(meta, chat_text, transcript, tone, transcript_note)
         "(마무리 1~2줄: 짧은 소감. 상투적인 마무리 금지)",
         "",
         "[참고 타임스탬프]",
-        "(00:00:00) 본문에서 다루지 않았거나 다시 보면 좋은 구간을 어떤 장면인지 짧은 설명으로 한 줄에 하나씩 몇 개 (어색한 전사 문장은 인용하지 마)",
+        "(00:00:00) 본문에서 다루지 않았거나 다시 보면 좋은 구간을 어떤 장면인지 짧은 설명으로 한 줄에 하나씩 몇 개 (따옴표로 대사·가사를 인용하지 마)",
         "",
         "[영상 정보]",
         f"- 제목: {title}",
@@ -1857,7 +1864,7 @@ def main():
             if gemini_key:
                 raw_review, model_used = gemini_generate(prompt, gemini_key)
             if not raw_review and groq_key:
-                raw_review, model_used = groq_generate(prompt, groq_key)
+                raw_review, model_used = groq_generate(prompt, groq_key, system=GROQ_SYSTEM_CAFE_REVIEW)
             if not raw_review:
                 model_used = "fallback"
             summary = finalize_cafe_review(raw_review, meta, chat, tone_label)
