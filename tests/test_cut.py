@@ -209,6 +209,19 @@ class SourceTests(unittest.TestCase):
         self.assertIn("file,http,https,tcp,tls,crypto", hls)
         self.assertEqual(hls[hls.index("-i") + 1], "/tmp/p.m3u8")
 
+    def test_ffmpeg_command_disables_hls_extension_picky_only_when_supported(self):
+        hls_source = {"kind": "hls", "url": "https://cdn.example/v.m3u8"}
+        with mock.patch.object(cut, "_HLS_EXTENSION_PICKY_OPT", True):
+            hls = cut.ffmpeg_command(hls_source, 0, 60, "/tmp/out.mp4", "/tmp/p.m3u8")
+            self.assertIn("-extension_picky", hls)
+            self.assertEqual(hls[hls.index("-extension_picky") + 1], "0")
+            self.assertLess(hls.index("-extension_picky"), hls.index("-i"))
+            mp4 = cut.ffmpeg_command({"kind": "mp4", "url": "https://cdn.example/v.mp4"}, 0, 60, "/tmp/out.mp4")
+            self.assertNotIn("-extension_picky", mp4)
+        with mock.patch.object(cut, "_HLS_EXTENSION_PICKY_OPT", False):
+            hls = cut.ffmpeg_command(hls_source, 0, 60, "/tmp/out.mp4", "/tmp/p.m3u8")
+            self.assertNotIn("-extension_picky", hls)
+
     def test_live_rewind_playback_becomes_hls_source(self):
         meta = {
             "videoId": "vid",

@@ -369,13 +369,41 @@ def rewrite_playlist(url, dest_path, http=http_request, _depth=0):
         f.write("\n".join(out) + "\n")
 
 
+_HLS_EXTENSION_PICKY_OPT = None
+
+
+def hls_extension_picky_option():
+    """ffmpeg 8+ 의 hls demuxer 는 extension_picky(기본 켜짐)로 세그먼트 확장자를 까다롭게 본다.
+
+    라이브 되감기 세그먼트는 `.m4v`(fMP4)인데 ffmpeg 8.0.1 의 mov 확장자 목록에는 m4v 가 없어
+    `Extension ... mismatches allowed extensions` → Invalid data found(code 183) 로 거절됐다
+    (9.x 에서 mov 목록에 m4v 가 추가돼 고침). 이 옵션이 있는 ffmpeg 일 때만 입력 옵션으로 끈다.
+    """
+    global _HLS_EXTENSION_PICKY_OPT
+    if _HLS_EXTENSION_PICKY_OPT is None:
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-h", "demuxer=hls"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=20,
+            )
+            _HLS_EXTENSION_PICKY_OPT = b"extension_picky" in (proc.stdout or b"")
+        except Exception:  # noqa: BLE001
+            _HLS_EXTENSION_PICKY_OPT = False
+    return ["-extension_picky", "0"] if _HLS_EXTENSION_PICKY_OPT else []
+
+
 def ffmpeg_command(source, start, duration, out_path, playlist_path=None):
     common = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if source["kind"] == "mp4":
         headers = "Referer: https://chzzk.naver.com/\r\nUser-Agent: " + USER_AGENT + "\r\n"
         inp = ["-headers", headers, "-ss", str(int(start)), "-t", str(int(duration)), "-i", source["url"]]
     else:
-        inp = ["-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-ss", str(int(start)), "-t", str(int(duration)), "-i", playlist_path]
+        inp = (
+            hls_extension_picky_option()
+            + ["-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-ss", str(int(start)), "-t", str(int(duration)), "-i", playlist_path]
+        )
     return common + inp + ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", "-y", out_path]
 
 
@@ -418,7 +446,17 @@ def extract_job(meta, job, workdir, sources=None, playback=None, runner=subproce
                 pass
         stderr_tail = ""
         try:
-            stderr_tail = " / ".join((proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:])[:400]
+            err_lines = [
+                line.strip()
+                for line in (proc.stderr or b"").decode("utf-8", "replace").splitlines()
+                if line.strip()
+            ]
+            important = [
+                line
+                for line in err_lines
+                if any(word in line for word in ("Error when loading", "mismatch", "allowed", "Unable", "Invalid", "Protocol"))
+            ]
+            stderr_tail = " / ".join((important or err_lines)[:4])[:400]
         except Exception:  # noqa: BLE001
             stderr_tail = ""
         if stderr_tail:
