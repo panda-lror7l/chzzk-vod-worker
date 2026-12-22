@@ -9,6 +9,8 @@ GitHub Actions `.github/workflows/cut.yml` (workflow_dispatch) 에서 돈다.
   MEMBER_ID/NAME      멤버 id·이름
   BROADCAST_DATE      KST 날짜 YYYY-MM-DD
   JOBS_JSON           [{"kind":"last10"|"clip","start":초,"duration":초,"pointTime"?:"HH:MM:SS","label"?:"..."}]
+                      center 클립은 {"kind":"clip","mode":"center","pointTime":"HH:MM:SS"|"pointSec":초,
+                      "beforeSec":초,"afterSec":초,"durationSec":초} — 시점 앞뒤 반반으로 자른다.
   DISCORD_USER_ID     결과를 DM으로 받을 디스코드 사용자 ID
   DISCORD_BOT_TOKEN   개인 봇(panda) 토큰
   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
@@ -372,8 +374,41 @@ def extract_job(meta, job, workdir, sources=None, playback=None, runner=subproce
 # ---------------------------------------------------------------- 작업·파일 이름
 
 
+def _job_int(item, *names):
+    for name in names:
+        value = item.get(name)
+        if value is None or value == "":
+            continue
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def parse_timestamp(text):
+    """"HH:MM:SS" / "MM:SS" / 초 숫자 -> 초. 못 읽으면 None."""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+", s):
+        return int(s)
+    parts = s.split(":")
+    if not (1 <= len(parts) <= 3) or not all(re.fullmatch(r"\d+", part or "") for part in parts):
+        return None
+    sec = 0
+    for part in parts:
+        sec = sec * 60 + int(part)
+    return sec
+
+
 def parse_jobs(raw, video_duration=0):
-    """JOBS_JSON 을 검사·보정해 [{kind,start,duration,pointTime?,label?}] 로 돌려준다."""
+    """JOBS_JSON 을 검사·보정해 [{kind,start,duration,pointTime?,label?}] 로 돌려준다.
+
+    mode 가 center 거나 beforeSec/afterSec(스네이크 포함) 이 있으면
+    point(시점) 기준 앞뒤 반반 구간으로 계산해 start/duration 을 채운다.
+    영상 끝을 넘겨도 [0, video_duration] 안으로 잘라 정상 구간만 추출한다.
+    """
     try:
         jobs = json.loads(raw) if isinstance(raw, str) else raw
     except Exception as e:
@@ -390,6 +425,57 @@ def parse_jobs(raw, video_duration=0):
             duration = int(item.get("duration") or 0)
         except (TypeError, ValueError):
             continue
+        point = str(item.get("pointTime") or "").strip()
+        label = str(item.get("label") or "").strip()
+
+        mode_raw = str(item.get("mode") or "").strip().lower()
+        before_sec = _job_int(item, "beforeSec", "before_sec")
+        after_sec = _job_int(item, "afterSec", "after_sec")
+        dur_sec = _job_int(item, "durationSec", "duration_sec")
+        point_sec = _job_int(item, "pointSec", "point_sec")
+        if point_sec is None:
+            point_sec = parse_timestamp(point)
+        is_center = kind == "clip" and (
+            mode_raw == "center"
+            or item.get("beforeSec") is not None
+            or item.get("before_sec") is not None
+            or item.get("afterSec") is not None
+            or item.get("after_sec") is not None
+        )
+
+        if is_center and point_sec is not None and point_sec >= 0:
+            total = dur_sec if dur_sec and dur_sec > 0 else (max(0, before_sec or 0) + max(0, after_sec or 0))
+            if total <= 0:
+                total = 120
+            if before_sec is None or before_sec < 0:
+                before_sec = total // 2
+            if after_sec is None or after_sec < 0:
+                after_sec = total - before_sec
+            start = max(0, point_sec - before_sec)
+            end = point_sec + after_sec
+            if video_duration and video_duration > 0:
+                if start >= video_duration:
+                    continue
+                end = min(int(video_duration), end)
+            duration = end - start
+            if duration < 1:
+                continue
+            job = {
+                "kind": "clip",
+                "start": start,
+                "duration": duration,
+                "mode": "center",
+                "pointSec": point_sec,
+                "pointTime": point[:32] or fmt_ts(point_sec),
+                "beforeSec": before_sec,
+                "afterSec": after_sec,
+                "durationSec": before_sec + after_sec,
+            }
+            if label:
+                job["label"] = label[:120]
+            out.append(job)
+            continue
+
         if video_duration and video_duration > 0:
             if start >= video_duration:
                 continue
@@ -397,10 +483,8 @@ def parse_jobs(raw, video_duration=0):
         if duration < 1:
             continue
         job = {"kind": kind, "start": start, "duration": duration}
-        point = str(item.get("pointTime") or "").strip()
         if point:
             job["pointTime"] = point
-        label = str(item.get("label") or "").strip()
         if label:
             job["label"] = label[:120]
         out.append(job)
@@ -421,6 +505,8 @@ def job_filename(member_name, broadcast_date, job):
     range_text = f"{fmt_ts(start).replace(':', '-')}~{fmt_ts(end).replace(':', '-')}"
     if job.get("kind") == "last10":
         tag = f"마지막10분 {range_text}"
+    elif job.get("mode") == "center":
+        tag = f"클립 {fmt_duration(job['duration'])} {range_text}"
     else:
         tag = f"클립 {range_text}"
     base = safe_filename_part(f"{member_name or '방송'} {broadcast_date or ''} {tag}")
@@ -432,6 +518,14 @@ def job_range_text(job):
     end = start + int(job["duration"])
     if job.get("kind") == "last10":
         return f"{fmt_ts(start)} ~ {fmt_ts(end)} (마지막 {fmt_duration(job['duration'])})"
+    if job.get("mode") == "center":
+        point_sec = job.get("pointSec")
+        point = int(point_sec) if point_sec is not None else (parse_timestamp(job.get("pointTime")) or end)
+        before = max(0, point - start)
+        after = max(0, end - point)
+        return (
+            f"{fmt_ts(start)} ~ {fmt_ts(end)} ({fmt_ts(point)} 기준 앞 {fmt_duration(before)} + 뒤 {fmt_duration(after)} · 총 {fmt_duration(job['duration'])})"
+        )
     point = job.get("pointTime") or fmt_ts(end)
     return f"{fmt_ts(start)} ~ {fmt_ts(end)} ({point} 기준 직전 {job['duration']}초)"
 
@@ -577,14 +671,16 @@ def ensure_member_folder(access_token, root_folder_id, member_name, http=http_re
     return ensure_folder(access_token, name=name, parent_id=root_folder_id, http=http)
 
 
-def upload_file_resumable(access_token, file_path, name, folder_id=None, http=http_request, chunk_size=UPLOAD_CHUNK):
-    """Drive resumable upload. 파일을 조각내 올리고 {id,name,webViewLink,size} 를 돌려준다."""
+def upload_file_resumable(access_token, file_path, name, folder_id=None, http=http_request, chunk_size=UPLOAD_CHUNK, app_properties=None):
+    """Drive resumable upload. 파일을 조각내 올리고 {id,name,webViewLink,size,md5Checksum} 를 돌려준다."""
     size = os.path.getsize(file_path)
     metadata = {"name": name}
     if folder_id:
         metadata["parents"] = [folder_id]
+    if app_properties:
+        metadata["appProperties"] = {str(k): str(v) for k, v in app_properties.items()}
     status, body, headers = http(
-        f"{DRIVE_UPLOAD_API}?uploadType=resumable&fields=id,name,webViewLink,size",
+        f"{DRIVE_UPLOAD_API}?uploadType=resumable&fields=id,name,webViewLink,size,md5Checksum",
         method="POST",
         headers={
             "Authorization": "Bearer " + access_token,
@@ -628,6 +724,7 @@ def upload_file_resumable(access_token, file_path, name, folder_id=None, http=ht
                     "name": str(parsed.get("name") or name),
                     "webViewLink": str(parsed.get("webViewLink") or (f"https://drive.google.com/file/d/{parsed.get('id')}/view" if parsed.get("id") else "")),
                     "size": size,
+                    "md5Checksum": str(parsed.get("md5Checksum") or ""),
                 }
             if status == 308:
                 offset = end + 1

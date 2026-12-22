@@ -6,8 +6,9 @@
 
 - **`summarize.yml`** — 다시보기 한 편의 채팅·음성을 정리해 디스코드로 보냅니다. 개인 봇의 `/다시보기정리` 와 `/다시보기후기` 가 부릅니다.
   - `mode=auto`·`chat_only` 는 방송 요약을 보내고, `mode=cafe_review` 는 네이버 카페에 바로 붙여넣을 수 있는 후기 초안 `cafe_review_{videoNo}.txt` 를 파일로 첨부합니다.
-- **`cut.yml`** — 다시보기에서 **마지막 10분**과 **시점 직전 120초 클립**을 1080p(가능한 최고 화질) `.mp4` 로 잘라 구글 드라이브에 올리고 디스코드 DM으로 파일명·링크·구간을 보냅니다. 개인 봇의 `/방종녹화` 와 클립 채널 이름 입력(120초 자동 컷)이 부릅니다.
+- **`cut.yml`** — 다시보기에서 **마지막 10분**과 클립을 1080p(가능한 최고 화질) `.mp4` 로 잘라 구글 드라이브에 올리고 디스코드 DM으로 파일명·링크·구간을 보냅니다. 개인 봇의 `/방종녹화` 와 클립 채널 이름 입력(직전 120초 자동 컷 · 이름+숫자 앞뒤 반반 자동 컷)이 부릅니다.
 - **`save-video.yml`** — X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질 `.mp4` 로 내려받아 구글 드라이브 최상단의 플랫폼별 폴더(기본 `X` / `치지직 클립` / `YouTube` / `Instagram`)에 올리고 디스코드 DM으로 플랫폼·파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
+- **`compress-old-clips.yml`** — 매일 **04:00 KST** (`cron '0 19 * * *'`) 에 3일(기본 72시간) 이상 지난 치지직 클립을 찾아 재인코딩해 용량을 줄입니다 (아래 참고).
 
 Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 
@@ -35,11 +36,26 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | 이름 | 필수 | 설명 |
 | --- | --- | --- |
 | `video_no` | ✔ | 치지직 영상 번호 |
-| `jobs` | ✔ | 추출 구간 JSON — `[{"kind":"last10","start":3120,"duration":600},{"kind":"clip","start":30,"duration":120,"pointTime":"00:02:30"}]` (초) |
+| `jobs` | ✔ | 추출 구간 JSON — `[{"kind":"last10","start":3120,"duration":600},{"kind":"clip","start":30,"duration":120,"pointTime":"00:02:30"}]` (초). 앞뒤 반반 클립은 `{"kind":"clip","mode":"center","pointTime":"00:10:00","pointSec":600,"beforeSec":180,"afterSec":180,"durationSec":360}` — `cut.py` 가 `start = max(0, point − before)`, `end = min(영상 길이, point + after)` 로 계산합니다 |
 | `member_id` / `member_name` | | 알림·파일 이름에 쓰는 멤버 정보 |
 | `video_title` / `broadcast_date` | | 알림 표시용 제목·KST 날짜(YYYY-MM-DD) |
 | `discord_user_id` | | 결과 DM을 받을 사용자 ID (기본 `940763046463291472`) |
 | `dry_run` | | `true` 면 추출만 하고 업로드·DM 을 건너뜀 |
+
+### `compress-old-clips.yml` — 3일 지난 치지직 클립 자동 압축
+
+매일 **04:00 KST**(`0 19 * * *`) 에 돌고, Actions 탭에서 수동(`workflow_dispatch`)으로도 실행할 수 있습니다.
+
+| 이름 | 필수 | 설명 |
+| --- | --- | --- |
+| `days` | | `createdTime` 기준 며칠 이상 지난 클립을 대상으로 할지 (기본 `3` = 72시간) |
+| `dry_run` | | `true` 면 대상 목록·예상 절감량만 출력하고 다운로드·압축·교체·DM 을 건너뜀 |
+
+- **스캔 범위**: 기본 드라이브(`yongjiarc@gmail.com`)와 설정돼 있으면 예비 드라이브(`tabilove.0907.bboong@gmail.com`)의 최상단 **`치지직 방종녹화`** 폴더와 그 하위 멤버 폴더들 안의 `.mp4` 만 봅니다. `X` · `YouTube` · `Instagram` 등 다른 최상단 폴더는 열지 않습니다.
+- **대상**: `createdTime` 이 `days` 이상 지난 **클립** 만 압축합니다. 전체녹화(파일명에 `마지막10분` · `방종녹화` · `전체녹화` 포함)는 건드리지 않고, `appProperties.compressed == "true"` 이거나 파일명이 `[압축]` 으로 끝나는 이미 압축된 파일은 건너뜁니다.
+- **재인코딩**: `ffmpeg -c:v libx264 -preset medium -crf 28 -pix_fmt yuv420p -movflags +faststart` (오디오는 원본이 128k 이하면 copy, 아니면 AAC 128k). 구글 드라이브 웹·iOS 어디서나 바로 재생되는 표준 mp4 입니다.
+- **교체 규칙**: `ffprobe` 로 영상·오디오 스트림과 길이(±2초 이내)를 확인하고 **15% 이상 작아졌을 때만** 같은 폴더에 `<원래 이름> [압축].mp4` 로 올립니다(`appProperties: { compressed: "true", original_bytes: "..." }`). 드라이브가 알려 주는 크기·MD5 가 로컬과 같을 때만 원본을 **휴지통**(`trashed: true`, 30일 복구 가능)으로 옮기고 영구 삭제는 하지 않습니다.
+- **알림**: 압축 건수·절감 MB·실패 건수를 디스코드 주인 DM 으로 요약합니다. 대상이 0건이면 조용히 끝냅니다. `dry_run=true` 때는 DM 을 보내지 않습니다.
 
 ### 구글 드라이브
 
@@ -71,7 +87,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | Secret | 쓰임 |
 | --- | --- |
 | `GROQ_API_KEY` / `GEMINI_API_KEY` | `summarize.yml` |
-| `PANDA_BOT_TOKEN` | 디스코드 전송·진행 메시지·DM |
+| `PANDA_BOT_TOKEN` | 디스코드 전송·진행 메시지·DM (`compress-old-clips.yml` 요약 DM 포함) |
 | `VOD_TRANSCRIPT_URL` / `VOD_TRANSCRIPT_SECRET` | `summarize.yml` 대본 저장 |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 데스크톱 OAuth 클라이언트 `s10-drive-sync` |
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | 기본 드라이브(`yongjiarc@gmail.com`) OAuth refresh token |

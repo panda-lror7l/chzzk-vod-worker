@@ -90,6 +90,83 @@ class UrlAndFilenameTests(unittest.TestCase):
         with self.assertRaises(cut.CutError):
             cut.parse_jobs(json.dumps([{"start": 500, "duration": 60}]), 500)
 
+    def test_parse_jobs_center_split_and_clamp(self):
+        jobs = cut.parse_jobs(
+            json.dumps(
+                [
+                    {
+                        "kind": "clip",
+                        "mode": "center",
+                        "pointTime": "00:10:00",
+                        "beforeSec": 180,
+                        "afterSec": 180,
+                        "durationSec": 360,
+                        "label": "이름+6분",
+                    }
+                ]
+            ),
+            3720,
+        )
+        self.assertEqual(
+            jobs,
+            [
+                {
+                    "kind": "clip",
+                    "start": 420,
+                    "duration": 360,
+                    "mode": "center",
+                    "pointSec": 600,
+                    "pointTime": "00:10:00",
+                    "beforeSec": 180,
+                    "afterSec": 180,
+                    "durationSec": 360,
+                    "label": "이름+6분",
+                }
+            ],
+        )
+        # 시점이 영상 앞이라 start 가 0 으로 잘림
+        near_start = cut.parse_jobs(
+            json.dumps([{"kind": "clip", "mode": "center", "pointSec": 60, "beforeSec": 180, "afterSec": 180, "durationSec": 360}]),
+            3720,
+        )[0]
+        self.assertEqual((near_start["start"], near_start["duration"], near_start["pointTime"]), (0, 240, "00:01:00"))
+        # 영상 끝을 넘기면 end = video_duration 으로 잘림
+        near_end = cut.parse_jobs(
+            json.dumps([{"kind": "clip", "mode": "center", "pointTime": "01:01:40", "beforeSec": 180, "afterSec": 180, "durationSec": 360}]),
+            3720,
+        )[0]
+        self.assertEqual((near_end["start"], near_end["duration"]), (3520, 200))
+        # 영상 길이를 모르면 끝을 자르지 않는다
+        unknown = cut.parse_jobs(json.dumps([{"kind": "clip", "before_sec": 60, "after_sec": 60, "pointTime": "00:00:30"}]), 0)[0]
+        self.assertEqual((unknown["start"], unknown["duration"]), (0, 90))
+        # beforeSec/afterSec 없이 mode=center + durationSec 만 있으면 반반
+        half = cut.parse_jobs(json.dumps([{"kind": "clip", "mode": "center", "pointSec": 600, "durationSec": 360}]), 3720)[0]
+        self.assertEqual((half["beforeSec"], half["afterSec"], half["start"], half["duration"]), (180, 180, 420, 360))
+        # 시점이 영상 밖이면 버림
+        with self.assertRaises(cut.CutError):
+            cut.parse_jobs(json.dumps([{"kind": "clip", "mode": "center", "pointSec": 5000, "beforeSec": 60, "afterSec": 60}]), 1000)
+
+    def test_job_filename_and_range_center(self):
+        job = {
+            "kind": "clip",
+            "start": 420,
+            "duration": 360,
+            "mode": "center",
+            "pointSec": 600,
+            "pointTime": "00:10:00",
+            "beforeSec": 180,
+            "afterSec": 180,
+            "durationSec": 360,
+        }
+        self.assertEqual(cut.job_filename("아라하시 타비", "2026-12-21", job), "아라하시 타비 2026-12-21 클립 6분 00-07-00~00-13-00.mp4")
+        self.assertEqual(cut.job_range_text(job), "00:07:00 ~ 00:13:00 (00:10:00 기준 앞 3분 + 뒤 3분 · 총 6분)")
+        clipped = {"kind": "clip", "start": 0, "duration": 90, "mode": "center", "pointSec": 30, "pointTime": "00:00:30"}
+        self.assertEqual(cut.job_range_text(clipped), "00:00:00 ~ 00:01:30 (00:00:30 기준 앞 30초 + 뒤 1분 · 총 1분 30초)")
+        self.assertEqual(cut.parse_timestamp("01:02:03"), 3723)
+        self.assertEqual(cut.parse_timestamp("02:03"), 123)
+        self.assertEqual(cut.parse_timestamp("45"), 45)
+        self.assertIsNone(cut.parse_timestamp("이상함"))
+
 
 class SourceTests(unittest.TestCase):
     def test_pick_video_sources_picks_highest_mp4_first(self):
@@ -317,6 +394,31 @@ class DriveTests(unittest.TestCase):
             self.assertEqual(len(puts), 2)
             self.assertTrue(puts[0]["headers"]["Content-Range"].startswith(f"bytes 0-{cut.UPLOAD_CHUNK - 1}/"))
             self.assertTrue(puts[1]["headers"]["Content-Range"].startswith(f"bytes {cut.UPLOAD_CHUNK}-"))
+
+    def test_upload_includes_app_properties(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append((url, method, data))
+            if method == "POST" and "uploadType=resumable" in url:
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            return 200, json.dumps({"id": "f9", "name": "a.mp4", "size": "5", "md5Checksum": "abc"}).encode(), {}
+
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.mp4"
+            f.write_bytes(b"hello")
+            out = cut.upload_file_resumable(
+                "tok",
+                str(f),
+                "a.mp4",
+                folder_id="fold1",
+                http=fake_http,
+                app_properties={"compressed": "true", "original_bytes": "100"},
+            )
+        meta = json.loads(calls[0][2].decode())
+        self.assertEqual(meta["appProperties"], {"compressed": "true", "original_bytes": "100"})
+        self.assertEqual(out["md5Checksum"], "abc")
+        self.assertEqual(out["id"], "f9")
 
     def test_ensure_folder_reuses_existing_or_creates(self):
         def existing(url, method="GET", headers=None, data=None, timeout=60):
