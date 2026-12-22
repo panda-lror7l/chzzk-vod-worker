@@ -29,6 +29,51 @@ CHAT_TIME_BUDGET = 900
 TRANSCRIBE_TIME_BUDGET = 16200  # 4시간 30분 — GitHub Actions 6시간 제한 전에 요약·전송을 마치기 위한 상한
 LOCAL_WHISPER_MODEL = "small"
 LOCAL_WHISPER_COMPUTE_TYPE = "int8"
+WHISPER_MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
+WHISPER_PROMPT_MAX_CHARS = 300
+WHISPER_HALLUCINATION_SHORT_LEN = 24
+WHISPER_NO_SPEECH_THRESHOLD = 0.6
+WHISPER_LOGPROB_THRESHOLD = -1.0
+WHISPER_COMPRESSION_THRESHOLD = 2.4
+
+# 스텔라이브 멤버 (full name, short name, fandom) — Whisper 발음 힌트용
+STELLIVE_MEMBERS = (
+    ("아야츠노 유니", "유니", "아르냥"),
+    ("사키하네 후야", "후야", "바쿠"),
+    ("시라유키 히나", "히나", "해둥이"),
+    ("네네코 마시로", "마시로", "마로"),
+    ("아카네 리제", "리제", "피엔나"),
+    ("아라하시 타비", "타비", "뿡댕이"),
+    ("텐코 시부키", "시부키", "이나리"),
+    ("아오쿠모 린", "린", "쿠리미"),
+    ("하나코 나나", "나나", "페토"),
+    ("유즈하 리코", "리코", "치코"),
+    ("시즈키 토아", "토아", "부마"),
+    ("코가네 랑", "랑", "호치"),
+    ("하나요 히요리", "히요리", "도리"),
+    ("토키노 메리", "메리", "단추"),
+)
+STELLIVE_FOUNDER = "강지"
+STELLIVE_TERMS = ("스텔라이브", "치지직", "버튜버", "합방", "오리곡", "후원", "클립")
+
+# Whisper 무음 구간에서 흔히 지어내는 문구 (단독/짧은 줄일 때만 제거)
+WHISPER_HALLUCINATION_PATTERNS = (
+    re.compile(r"다음\s*영상에서\s*(?:만나요|만납시다|뵙겠습니다|봐요|세계였습니다)"),
+    re.compile(r"이\s*시각\s*(?:세계였습니다|뉴스였습니다)"),
+    re.compile(r"시청해\s*주셔서\s*감사합니다"),
+    re.compile(r"구독(?:과|와|,)?\s*좋아요"),
+    re.compile(r"좋아요(?:와|과|,)?\s*구독"),
+    re.compile(r"(?:MBC|KBS|SBS|JTBC|YTN|EBS|MBN|TVN|OCN)\s*뉴스"),
+    re.compile(r"자막\s*(?:제공|번역|편집)"),
+    re.compile(r"영상\s*편집"),
+    re.compile(r"(?:구독|좋아요)\s*부탁드립니다"),
+    re.compile(r"thanks\s*for\s*watching", re.I),
+    re.compile(r"subtitles?\s*(?:by|provided)", re.I),
+)
+# 짧은 감탄사가 연달아 도배될 때 첫 줄만 남긴다
+FILLER_INTERJECTIONS = frozenset(
+    "아 아아 어 어어 으 으으 음 음음 응 응응 네 네네 예 오 우 와 헉 하 흐 흐흐 후 자 저 그 앗 에 엥 야 호 잉 뭐 막 이렇게".split()
+)
 
 STOPWORDS = set(
     "그리고 그래서 하지만 근데 진짜 너무 엄청 완전 이거 저거 그거 여기 거기 우리 저희 아니다 맞다 한다 했다 있음 없음 하는 하고 해서 됩니다 입니다 사람 그냥 좀 더 안 못 잘 왜 뭐 뭔 누구 어디 언제 어떻게 이제 다시 아직 벌써 이미 막 딱 걍 그럼 그러면 아니야 아니지 그때 이번 저번 같아 같아요 같은 거의 정도 때문 부분 느낌 생각 때리는 듯 해요 합니다 이요 예요 이다 이에요 네요 군요 잖아 잖아요 그러니까 그러다 근데요 엥 와 헐 앗 아 오 어 음 흠 하하 하하하 ㅋㅋㅋ ㅋㅋㅋㅋ ㅎㅎㅎ".split()
@@ -559,7 +604,7 @@ def encode_multipart(fields, files):
     return b"".join(parts), "multipart/form-data; boundary=" + boundary
 
 
-def whisper_chunk(path, model, api_key):
+def whisper_chunk(path, model, api_key, prompt=""):
     with open(path, "rb") as f:
         data = f.read()
     fields = [
@@ -569,6 +614,8 @@ def whisper_chunk(path, model, api_key):
         ("temperature", "0"),
         ("timestamp_granularities[]", "segment"),
     ]
+    if prompt:
+        fields.append(("prompt", prompt))
     body, ctype = encode_multipart(fields, [("file", "audio.mp3", "audio/mpeg", data)])
     status, resp, _ = http_request(
         f"{GROQ_API}/audio/transcriptions",
@@ -615,8 +662,166 @@ def reset_local_whisper_model():
         _local_whisper_model = None
 
 
-def transcribe_local_chunk(model, path):
-    segments_iter, _info = model.transcribe(path, language="ko", vad_filter=True)
+def clean_prompt_text(value, limit=60):
+    text = str(value or "")
+    text = re.sub(r"[^\w\s!?.,~+&'\"()\-:/]", " ", text)
+    text = re.sub(r"\(\s*\)", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -_/.")
+    return text[:limit].strip()
+
+
+def build_whisper_prompt(meta):
+    """방송 정보로 Whisper prompt(initial_prompt)를 만든다 — 고유명사 발음 힌트."""
+    meta = meta if isinstance(meta, dict) else {}
+    channel = clean_prompt_text((meta.get("channel") or {}).get("channelName") or "", 30)
+    title = clean_prompt_text(meta.get("videoTitle") or "", 60)
+    names = ", ".join(full for full, _short, _fan in STELLIVE_MEMBERS) + ", " + STELLIVE_FOUNDER
+    fans = ", ".join(fan for _full, _short, fan in STELLIVE_MEMBERS if fan)
+    head = ["스텔라이브 버튜버 방송 대본입니다."]
+    if channel:
+        head.append(f"채널: {channel}.")
+    tail = []
+    if names:
+        tail.append(f"멤버: {names}.")
+    if fans:
+        tail.append(f"팬덤: {fans}.")
+    if STELLIVE_TERMS:
+        tail.append("용어: " + ", ".join(STELLIVE_TERMS) + ".")
+    title_part = f"제목: '{title}'." if title else ""
+    room = WHISPER_PROMPT_MAX_CHARS - len(" ".join(head + (["x"] if title_part else []) + tail))
+    if title_part and len(title_part) - 1 > room:
+        if room >= 8:
+            title = title[: room - len("제목: ''.")].strip()
+            title_part = f"제목: '{title}'." if title else ""
+        else:
+            title_part = ""
+    parts = head + ([title_part] if title_part else []) + tail
+    prompt = " ".join(parts)
+    if len(prompt) > WHISPER_PROMPT_MAX_CHARS:
+        prompt = prompt[:WHISPER_PROMPT_MAX_CHARS].rsplit(" ", 1)[0].rstrip()
+    return prompt
+
+
+def _transcript_key(text):
+    return re.sub(r"[\W_]+", "", str(text or "").lower())
+
+
+def is_hallucination_line(text):
+    """Whisper 가 무음 구간에서 지어내는 대표 문구를 단독·짧은 줄일 때만 걸러 낸다."""
+    s = " ".join(str(text or "").split()).strip()
+    if not s:
+        return True
+    for pattern in WHISPER_HALLUCINATION_PATTERNS:
+        for match in pattern.finditer(s):
+            rest = _transcript_key(s[: match.start()] + s[match.end():])
+            if len(rest) <= 2:
+                return True
+    if len(_transcript_key(s)) <= WHISPER_HALLUCINATION_SHORT_LEN:
+        for pattern in WHISPER_HALLUCINATION_PATTERNS:
+            if pattern.search(s):
+                return True
+    return False
+
+
+def is_hallucination_segment(segment):
+    """Whisper 세그먼트를 신뢰도 지표(no_speech_prob·avg_logprob·compression_ratio)와 문구로 판정한다."""
+    if not isinstance(segment, dict):
+        return True
+    if is_hallucination_line(segment.get("text")):
+        return True
+    no_speech = segment.get("no_speech_prob")
+    avg_logprob = segment.get("avg_logprob")
+    compression = segment.get("compression_ratio")
+    if (
+        isinstance(no_speech, (int, float))
+        and isinstance(avg_logprob, (int, float))
+        and no_speech > WHISPER_NO_SPEECH_THRESHOLD
+        and avg_logprob < WHISPER_LOGPROB_THRESHOLD
+    ):
+        return True
+    if isinstance(compression, (int, float)) and compression > WHISPER_COMPRESSION_THRESHOLD:
+        return True
+    return False
+
+
+def _collapse_transcript_items(items, max_loop_period=4):
+    out = []
+    prev_filler = False
+    active_cycle = None
+    for item in items:
+        key = item["key"]
+        is_filler = key in FILLER_INTERJECTIONS
+        if is_filler and prev_filler:
+            continue
+        if active_cycle:
+            expected = active_cycle[len(out) % len(active_cycle)]
+            if key == expected:
+                continue
+            active_cycle = None
+        out.append(item)
+        prev_filler = is_filler
+        changed = True
+        while changed:
+            changed = False
+            for period in range(1, max_loop_period + 1):
+                if len(out) >= period * 2:
+                    tail = [x["key"] for x in out[-period * 2:]]
+                    if tail[:period] == tail[period:]:
+                        active_cycle = tail[:period]
+                        del out[-period:]
+                        prev_filler = bool(out) and out[-1]["key"] in FILLER_INTERJECTIONS
+                        changed = True
+                        break
+    return out
+
+
+def clean_transcript_segments(segments):
+    """Whisper 세그먼트에서 무음 환각·저신뢰·연속 반복 루프를 걸러 낸다.
+
+    start/end/text 와 선택 필드(no_speech_prob·avg_logprob·compression_ratio)를 가진
+    dict 목록이면 된다. 필드가 없는 단순 dict도 안전하며 원본은 바꾸지 않는다.
+    """
+    items = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        text = " ".join(str(seg.get("text") or "").split()).strip()
+        if not text or is_hallucination_segment(seg):
+            continue
+        key = _transcript_key(text)
+        if not key:
+            continue
+        items.append({"key": key, "text": text, "seg": seg})
+    result = []
+    for item in _collapse_transcript_items(items):
+        seg = dict(item["seg"])
+        seg["text"] = item["text"]
+        result.append(seg)
+    return result
+
+
+def transcribe_local_chunk(model, path, initial_prompt=""):
+    kwargs = {
+        "language": "ko",
+        "vad_filter": True,
+        "vad_parameters": {"min_silence_duration_ms": 500},
+        "condition_on_previous_text": False,
+        "repetition_penalty": 1.1,
+        "no_speech_threshold": WHISPER_NO_SPEECH_THRESHOLD,
+        "log_prob_threshold": WHISPER_LOGPROB_THRESHOLD,
+        "compression_ratio_threshold": WHISPER_COMPRESSION_THRESHOLD,
+    }
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    try:
+        segments_iter, _info = model.transcribe(path, **kwargs)
+    except TypeError as e:
+        # 예전 faster-whisper 는 repetition_penalty 를 모른다 — 그때만 빼고 다시 호출
+        if "repetition_penalty" in str(e):
+            kwargs.pop("repetition_penalty", None)
+            segments_iter, _info = model.transcribe(path, **kwargs)
+        else:
+            raise
     segments = []
     texts = []
     for seg in segments_iter:
@@ -624,13 +829,16 @@ def transcribe_local_chunk(model, path):
         if not text:
             continue
         texts.append(text)
-        segments.append(
-            {
-                "start": float(getattr(seg, "start", 0) or 0),
-                "end": float(getattr(seg, "end", 0) or 0),
-                "text": text,
-            }
-        )
+        item = {
+            "start": float(getattr(seg, "start", 0) or 0),
+            "end": float(getattr(seg, "end", 0) or 0),
+            "text": text,
+        }
+        for name in ("no_speech_prob", "avg_logprob", "compression_ratio"):
+            value = getattr(seg, name, None)
+            if isinstance(value, (int, float)):
+                item[name] = float(value)
+        segments.append(item)
     return {"text": " ".join(texts), "segments": segments}
 
 
@@ -662,15 +870,17 @@ def transcribe_chunks(
     time_budget=None,
     started_at=None,
     clock=None,
+    prompt="",
 ):
-    transcript_lines = []
+    collected_segments = []
     covered = 0
     reason = ""
     now = clock or time.monotonic
     budget = TRANSCRIBE_TIME_BUDGET if time_budget is None else time_budget
     started = now() if started_at is None else started_at
     total = len(chunks)
-    models = ["whisper-large-v3-turbo", "whisper-large-v3"]
+    models = list(WHISPER_MODELS)
+    whisper_prompt = str(prompt or "").strip()
     local_mode = not str(api_key or "").strip()
     fallback = False
     local_model = None
@@ -698,7 +908,7 @@ def transcribe_chunks(
         if not local_mode:
             for model in models:
                 for attempt in range(2):
-                    status, data = whisper_chunk(path, model, api_key)
+                    status, data = whisper_chunk(path, model, api_key, prompt=whisper_prompt)
                     if status == 200 and isinstance(data, dict):
                         result = data
                         break
@@ -787,7 +997,7 @@ def transcribe_chunks(
                     fallback=fallback,
                     message="로컬 AI로 이어서 전사 중…" if fallback else "로컬 AI로 전사 중…",
                 )
-                result = transcribe_local_chunk(local_model, path)
+                result = transcribe_local_chunk(local_model, path, initial_prompt=whisper_prompt)
                 engine_local = True
             except ImportError:
                 reason = "local_unavailable"
@@ -814,13 +1024,23 @@ def transcribe_chunks(
         segments = result.get("segments")
         if isinstance(segments, list) and segments:
             for seg in segments:
-                seg_text = str(seg.get("text") or "").strip()
+                if not isinstance(seg, dict):
+                    continue
+                seg_text = " ".join(str(seg.get("text") or "").split()).strip()
                 if not seg_text:
                     continue
                 start = offset + float(seg.get("start") or 0)
-                transcript_lines.append(f"[{fmt_ts(start)}] {seg_text}")
+                end = offset + float(seg.get("end") or seg.get("start") or 0)
+                item = {"start": start, "end": end, "text": seg_text}
+                for metric in ("no_speech_prob", "avg_logprob", "compression_ratio"):
+                    value = seg.get(metric)
+                    if isinstance(value, (int, float)):
+                        item[metric] = float(value)
+                collected_segments.append(item)
         elif text:
-            transcript_lines.append(f"[{fmt_ts(offset)}] {text}")
+            collected_segments.append(
+                {"start": float(offset), "end": float(offset + chunk_seconds), "text": text}
+            )
         chunk_len = None
         if isinstance(segments, list) and segments:
             try:
@@ -843,6 +1063,12 @@ def transcribe_chunks(
             fallback=fallback,
             message="로컬 AI 전사 완료" if engine_local else "Groq Whisper 전사 완료",
         )
+    cleaned_segments = clean_transcript_segments(collected_segments)
+    if len(cleaned_segments) != len(collected_segments):
+        log(f"transcript filter: {len(collected_segments)} → {len(cleaned_segments)} segments")
+    transcript_lines = [
+        f"[{fmt_ts(seg.get('start') or 0)}] {seg['text']}" for seg in cleaned_segments
+    ]
     return "\n".join(transcript_lines), covered, reason
 
 
@@ -1775,6 +2001,8 @@ def main():
                             lines.append(f"• {state['message']}")
                         status.update(title, lines, force=bool(state.get("switched")), url=video_url)
 
+                    whisper_prompt = build_whisper_prompt(meta)
+                    log(f"transcribe: prompt chars={len(whisper_prompt)}")
                     transcript, covered, reason = transcribe_chunks(
                         chunks,
                         transcribe_key,
@@ -1782,6 +2010,7 @@ def main():
                         on_status=on_transcribe_status,
                         time_budget=transcribe_budget,
                         started_at=run_started,
+                        prompt=whisper_prompt,
                     )
             except AudioError:
                 transcript = ""

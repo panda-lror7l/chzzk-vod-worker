@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -659,8 +660,56 @@ class LocalWhisperTests(unittest.TestCase):
         self.assertEqual(model.captured[0], "/tmp/chunk_000.mp3")
         self.assertEqual(model.captured[1]["language"], "ko")
         self.assertTrue(model.captured[1]["vad_filter"])
+        self.assertFalse(model.captured[1]["condition_on_previous_text"])
+        self.assertEqual(model.captured[1]["repetition_penalty"], 1.1)
+        self.assertEqual(model.captured[1]["vad_parameters"], {"min_silence_duration_ms": 500})
+        self.assertEqual(model.captured[1]["no_speech_threshold"], 0.6)
+        self.assertEqual(model.captured[1]["log_prob_threshold"], -1.0)
+        self.assertEqual(model.captured[1]["compression_ratio_threshold"], 2.4)
+        self.assertNotIn("initial_prompt", model.captured[1])
         self.assertEqual(data["text"], "안녕 반가워")
         self.assertEqual(data["segments"][1], {"start": 2.0, "end": 3.5, "text": "반가워"})
+
+    def test_transcribe_local_chunk_passes_initial_prompt_and_keeps_confidence_metrics(self):
+        class Seg:
+            def __init__(self, start, end, text, **kw):
+                self.start, self.end, self.text = start, end, text
+                for key, value in kw.items():
+                    setattr(self, key, value)
+
+        class FakeModel:
+            def transcribe(self, path, **kwargs):
+                self.captured = kwargs
+                return iter(
+                    [Seg(0.0, 1.0, " 안녕", no_speech_prob=0.1, avg_logprob=-0.2, compression_ratio=1.0)]
+                ), object()
+
+        model = FakeModel()
+        data = summarize.transcribe_local_chunk(model, "/tmp/a.mp3", initial_prompt="멤버: 아라하시 타비")
+        self.assertEqual(model.captured["initial_prompt"], "멤버: 아라하시 타비")
+        self.assertEqual(data["segments"][0]["no_speech_prob"], 0.1)
+        self.assertEqual(data["segments"][0]["avg_logprob"], -0.2)
+        self.assertEqual(data["segments"][0]["compression_ratio"], 1.0)
+
+    def test_transcribe_local_chunk_retries_without_repetition_penalty_on_old_version(self):
+        class Seg:
+            start, end, text = 0.0, 1.0, "안녕"
+
+        class FakeModel:
+            def __init__(self):
+                self.kwargs_seen = []
+
+            def transcribe(self, path, **kwargs):
+                self.kwargs_seen.append(kwargs)
+                if "repetition_penalty" in kwargs:
+                    raise TypeError("transcribe() got an unexpected keyword argument 'repetition_penalty'")
+                return iter([Seg()]), object()
+
+        model = FakeModel()
+        data = summarize.transcribe_local_chunk(model, "/tmp/a.mp3")
+        self.assertEqual(len(model.kwargs_seen), 2)
+        self.assertNotIn("repetition_penalty", model.kwargs_seen[1])
+        self.assertEqual(data["text"], "안녕")
 
 
 class TranscribeFallbackTests(unittest.TestCase):
@@ -669,13 +718,13 @@ class TranscribeFallbackTests(unittest.TestCase):
     def test_groq_429_switches_to_local_for_current_and_remaining_chunks(self):
         groq_calls = []
 
-        def fake_whisper(path, model, key):
+        def fake_whisper(path, model, key, prompt=""):
             groq_calls.append((path, model))
             return 429, None
 
         local_calls = []
 
-        def fake_local(model, path):
+        def fake_local(model, path, initial_prompt=""):
             local_calls.append(path)
             return {"text": f"로컬 {path}", "segments": [{"start": 0.0, "end": 3.0, "text": f"로컬 {path}"}]}
 
@@ -688,7 +737,7 @@ class TranscribeFallbackTests(unittest.TestCase):
             )
         self.assertEqual(
             groq_calls,
-            [("a.mp3", "whisper-large-v3-turbo"), ("a.mp3", "whisper-large-v3")],
+            [("a.mp3", "whisper-large-v3"), ("a.mp3", "whisper-large-v3-turbo")],
         )
         self.assertEqual(local_calls, ["a.mp3", "b.mp3"])
         self.assertEqual(covered, 6)
@@ -717,7 +766,7 @@ class TranscribeFallbackTests(unittest.TestCase):
     def test_first_chunk_groq_ok_then_429_falls_back_from_second_chunk(self):
         calls = []
 
-        def fake_whisper(path, model, key):
+        def fake_whisper(path, model, key, prompt=""):
             calls.append((path, model))
             if path == "a.mp3":
                 return 200, {"text": "groq", "segments": [{"start": 0.0, "end": 1.0, "text": "groq"}]}
@@ -745,9 +794,9 @@ class TranscribeFallbackTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ("a.mp3", "whisper-large-v3-turbo"),
-                ("b.mp3", "whisper-large-v3-turbo"),
+                ("a.mp3", "whisper-large-v3"),
                 ("b.mp3", "whisper-large-v3"),
+                ("b.mp3", "whisper-large-v3-turbo"),
             ],
         )
 
@@ -755,7 +804,7 @@ class TranscribeFallbackTests(unittest.TestCase):
         now = [0.0]
         processed = []
 
-        def fake_local(model, path):
+        def fake_local(model, path, initial_prompt=""):
             processed.append(path)
             now[0] += 60
             return {"text": path, "segments": [{"start": 0.0, "end": 10.0, "text": path}]}
@@ -790,6 +839,218 @@ class TranscribeFallbackTests(unittest.TestCase):
             text, covered, reason = summarize.transcribe_chunks(["a.mp3"], "", 1200)
         self.assertEqual(reason, "local_unavailable")
         self.assertEqual((text, covered), ("", 0))
+
+
+class WhisperPromptTests(unittest.TestCase):
+    def test_prompt_includes_channel_title_members_fandom_and_terms(self):
+        prompt = summarize.build_whisper_prompt(
+            {
+                "videoTitle": "피크! feat.에일리 쩡혁 ( ܸ ⩌⩩⩌ ܸ )",
+                "channel": {"channelName": "강지"},
+            }
+        )
+        for needle in [
+            "강지",
+            "피크! feat.에일리 쩡혁",
+            "아야츠노 유니",
+            "아라하시 타비",
+            "텐코 시부키",
+            "토키노 메리",
+            "뿡댕이",
+            "스텔라이브",
+        ]:
+            self.assertIn(needle, prompt)
+        self.assertNotIn("ܸ", prompt)
+        self.assertNotIn("⩌", prompt)
+        self.assertLessEqual(len(prompt), summarize.WHISPER_PROMPT_MAX_CHARS)
+
+    def test_prompt_handles_empty_meta_and_caps_long_title(self):
+        prompt = summarize.build_whisper_prompt({})
+        self.assertIn("아라하시 타비", prompt)
+        self.assertLessEqual(len(prompt), summarize.WHISPER_PROMPT_MAX_CHARS)
+        self.assertEqual(summarize.build_whisper_prompt(None), prompt)
+        long_prompt = summarize.build_whisper_prompt(
+            {"videoTitle": "아주 긴 제목 " * 40, "channel": {"channelName": "아라하시 타비"}}
+        )
+        self.assertIn("아라하시 타비", long_prompt)
+        self.assertIn("멤버: 아야츠노 유니", long_prompt)
+        self.assertLessEqual(len(long_prompt), summarize.WHISPER_PROMPT_MAX_CHARS)
+        self.assertTrue(long_prompt.endswith("."))
+
+
+class HallucinationFilterTests(unittest.TestCase):
+    def test_detects_common_korean_whisper_hallucinations(self):
+        for line in [
+            "다음 영상에서 만나요.",
+            "다음 영상에서 만나요. 아 왈",
+            "다음 영상에서 세계였습니다.",
+            "이 시각 세계였습니다.",
+            "시청해 주셔서 감사합니다",
+            "구독과 좋아요",
+            "구독, 좋아요",
+            "MBC 뉴스",
+            "KBS 뉴스입니다",
+            "SBS 뉴스",
+            "자막 제공",
+            "영상 편집",
+            "   ",
+            "",
+        ]:
+            self.assertTrue(summarize.is_hallucination_line(line), line)
+
+    def test_keeps_real_speech_that_mentions_similar_words(self):
+        for line in [
+            "여러분 하기 전에 구독, 좋아요, 알림, 초대해주셔서 감사드리고요.",
+            "구독",
+            "그걸 처먹어. 이 부분은 이 부분을영상에서 만나요.",
+            "다음 영상에서 보여줄게",
+            "아 푸지니님 신문지주 감사합니다",
+        ]:
+            self.assertFalse(summarize.is_hallucination_line(line), line)
+
+
+class TranscriptCleaningTests(unittest.TestCase):
+    def test_drops_low_confidence_and_repetitive_segments(self):
+        segments = [
+            {"start": 0, "text": "안녕하세요", "no_speech_prob": 0.1, "avg_logprob": -0.2, "compression_ratio": 1.1},
+            {"start": 1, "text": "무음 환각", "no_speech_prob": 0.9, "avg_logprob": -1.4, "compression_ratio": 1.2},
+            {"start": 2, "text": "반복 루프", "no_speech_prob": 0.1, "avg_logprob": -0.3, "compression_ratio": 3.0},
+            {"start": 3, "text": "다음 영상에서 만나요."},
+            {"start": 4, "text": "자신 있는 발화", "no_speech_prob": 0.7, "avg_logprob": -0.2, "compression_ratio": 1.0},
+        ]
+        cleaned = summarize.clean_transcript_segments(segments)
+        self.assertEqual([s["text"] for s in cleaned], ["안녕하세요", "자신 있는 발화"])
+        self.assertEqual([s["start"] for s in cleaned], [0, 4])
+        self.assertEqual(len(segments), 5)  # 원본 유지
+
+    def test_handles_simple_dicts_and_skips_empty(self):
+        cleaned = summarize.clean_transcript_segments(
+            [
+                {"start": 0, "text": "안녕"},
+                {"start": 1, "text": ""},
+                {"start": 2, "text": "   "},
+                None,
+                {"start": 3, "text": "반가워"},
+            ]
+        )
+        self.assertEqual([s["text"] for s in cleaned], ["안녕", "반가워"])
+
+    def test_collapses_consecutive_duplicates_and_filler_runs(self):
+        segments = [
+            {"start": 0, "text": "아"},
+            {"start": 1, "text": "아.."},
+            {"start": 2, "text": "어"},
+            {"start": 3, "text": "음."},
+            {"start": 4, "text": "살다살다 별일이 다 있네"},
+            {"start": 5, "text": "이렇게"},
+            {"start": 6, "text": "이렇게"},
+        ]
+        cleaned = summarize.clean_transcript_segments(segments)
+        self.assertEqual([s["text"] for s in cleaned], ["아", "살다살다 별일이 다 있네", "이렇게"])
+
+    def test_collapses_alternating_repeat_loop(self):
+        segments = [
+            {"start": 0, "text": "내가 빠질 곳이 없는 거야"},
+            {"start": 2, "text": "이 순간적인 이 판단에서"},
+            {"start": 4, "text": "내가 빠질 곳이 없는 거야"},
+            {"start": 6, "text": "이 순간적인 이 판단에서"},
+            {"start": 8, "text": "내가 빠질 곳이 없는 거야"},
+            {"start": 10, "text": "그래서 난 속도를 줄였지"},
+        ]
+        cleaned = summarize.clean_transcript_segments(segments)
+        self.assertEqual(
+            [s["text"] for s in cleaned],
+            ["내가 빠질 곳이 없는 거야", "이 순간적인 이 판단에서", "그래서 난 속도를 줄였지"],
+        )
+        self.assertEqual([s["start"] for s in cleaned], [0, 2, 10])
+
+    def test_transcribe_chunks_passes_prompt_and_filters_hallucinations(self):
+        calls = []
+
+        def fake_whisper(path, model, key, prompt=""):
+            calls.append((path, model, prompt))
+            return 200, {
+                "text": "안녕",
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 1.0,
+                        "text": "안녕하세요",
+                        "no_speech_prob": 0.1,
+                        "avg_logprob": -0.2,
+                        "compression_ratio": 1.1,
+                    },
+                    {
+                        "start": 1.0,
+                        "end": 2.0,
+                        "text": "다음 영상에서 만나요.",
+                        "no_speech_prob": 0.9,
+                        "avg_logprob": -1.5,
+                        "compression_ratio": 1.0,
+                    },
+                    {"start": 2.0, "end": 3.0, "text": "안녕하세요"},
+                ],
+            }
+
+        prompt = "스텔라이브 버튜버 방송 대본입니다. 멤버: 아라하시 타비."
+        with mock.patch.object(summarize, "whisper_chunk", side_effect=fake_whisper):
+            text, covered, reason = summarize.transcribe_chunks(
+                ["a.mp3"], "groq-key", 1200, prompt=prompt
+            )
+        self.assertEqual(calls, [("a.mp3", "whisper-large-v3", prompt)])
+        self.assertIn("[00:00:00] 안녕하세요", text)
+        self.assertNotIn("다음 영상에서 만나요", text)
+        self.assertEqual(text.count("안녕하세요"), 1)
+        self.assertEqual(reason, "")
+
+    def test_transcribe_chunks_passes_initial_prompt_to_local(self):
+        captured = {}
+
+        def fake_local(model, path, initial_prompt=""):
+            captured["prompt"] = initial_prompt
+            return {"text": "안녕", "segments": [{"start": 0.0, "end": 1.0, "text": "안녕"}]}
+
+        with mock.patch.object(summarize, "load_local_whisper_model", return_value=object()), mock.patch.object(
+            summarize, "transcribe_local_chunk", side_effect=fake_local
+        ):
+            text, covered, reason = summarize.transcribe_chunks(["a.mp3"], "", 1200, prompt="힌트")
+        self.assertEqual(captured["prompt"], "힌트")
+        self.assertIn("[00:00:00] 안녕", text)
+
+
+class WhisperChunkPromptTests(unittest.TestCase):
+    def test_whisper_chunk_sends_prompt_field(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append(data)
+            return 200, b'{"text":"ok","segments":[]}', {}
+
+        with tempfile.NamedTemporaryFile(suffix=".mp3") as f:
+            f.write(b"ID3fake")
+            f.flush()
+            with mock.patch.object(summarize, "http_request", side_effect=fake_http):
+                status, data = summarize.whisper_chunk(
+                    f.name, "whisper-large-v3", "key", prompt="멤버: 아라하시 타비"
+                )
+        self.assertEqual(status, 200)
+        body = calls[0].decode("utf-8")
+        self.assertIn('name="prompt"', body)
+        self.assertIn("아라하시 타비", body)
+
+    def test_whisper_chunk_omits_prompt_when_empty(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append(data)
+            return 200, b"{}", {}
+
+        with tempfile.NamedTemporaryFile(suffix=".mp3") as f:
+            f.write(b"ID3fake")
+            f.flush()
+            with mock.patch.object(summarize, "http_request", side_effect=fake_http):
+                summarize.whisper_chunk(f.name, "whisper-large-v3", "key")
+        self.assertNotIn('name="prompt"', calls[0].decode("utf-8"))
 
 
 class AudioStatusTitleTests(unittest.TestCase):

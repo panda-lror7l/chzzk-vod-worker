@@ -24,6 +24,13 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | `dry_run` | | `true` 면 디스코드로 보내지 않고 결과 파일만 만들어 artifact 로 올림 (`cafe_review` 검증용) |
 | `force_local` | | Groq 없이 로컬 faster-whisper 로만 전사 |
 
+#### 전사 정확도 · 환각 제거
+
+- **Groq Whisper 모델 순서**: `whisper-large-v3` 를 먼저 쓰고, 429 한도에 걸리면 `whisper-large-v3-turbo` 로 자동 폴백합니다.
+- **방송별 `prompt` 힌트**: 채널명·방송 제목(장식·특수문자 제거)·스텔라이브 멤버 15명 이름·팬덤 이름·용어를 300자 이내 한국어 문장으로 만들어 Groq `prompt` 와 로컬 `initial_prompt` 로 전달합니다.
+- **무음 환각·반복 루프 제거**: `no_speech_prob`(> 0.6)와 `avg_logprob`(< -1.0), `compression_ratio`(> 2.4) 로 저신뢰 세그먼트를 거르고, `다음 영상에서 만나요` · `이 시각 세계였습니다` · `시청해 주셔서 감사합니다` · `구독과 좋아요` · `MBC/KBS/SBS 뉴스` · `자막 제공` · `영상 편집` 같은 대표 환각 문구를 단독·짧은 줄일 때만 제거합니다. 연속 동일 문장, 1~2글자 감탄사 도배, `A B A B` 같은 짧은 반복 루프도 한 번만 남깁니다.
+- **로컬 faster-whisper 폴백**: `condition_on_previous_text=False`, `repetition_penalty=1.1`(지원 안 하면 자동 생략), `vad_filter=True` + `vad_parameters={"min_silence_duration_ms": 500}`, `no_speech_threshold=0.6`, `log_prob_threshold=-1.0`, `compression_ratio_threshold=2.4`. 기본 모델은 `small` 그대로이고 `LOCAL_WHISPER_MODEL` 환경변수로 `medium` 등으로 바꿀 수 있습니다.
+
 #### `cafe_review` 후기 `.txt` 규칙
 
 - `cafe_review_{videoNo}.txt` (UTF-8) 파일을 결과 메시지에 첨부합니다. 마크다운 기호(`**`, `##`, `---`, 백틱)와 과한 이모지 없이 순수 텍스트로 씁니다.
