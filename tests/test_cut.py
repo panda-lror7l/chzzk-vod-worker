@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -504,6 +505,50 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(cut.ensure_member_folder("tok", "root1", "  /  ", http=boom), "root1")
         self.assertEqual(calls, [])
 
+    def test_date_folder_name_prefers_broadcast_then_publish_then_kst_today(self):
+        today = datetime.now(cut.KST).strftime("%Y-%m-%d")
+        self.assertEqual(cut.date_folder_name("2026-12-21", {"publishDate": "2026-12-20 21:00:00"}), "2026-12-21")
+        self.assertEqual(cut.date_folder_name("", {"publishDate": "2026-12-20 21:00:00"}), "2026-12-20")
+        self.assertEqual(cut.date_folder_name("  ", {"openDate": "2026-12-19T10:00:00"}), "2026-12-19")
+        self.assertEqual(cut.date_folder_name("2026-02-31", {}), today)
+        self.assertEqual(cut.date_folder_name("", None), today)
+        self.assertEqual(cut.date_folder_name("2026/12/21", {"publishDate": "bad"}), today)
+        self.assertEqual(cut.valid_date_folder("2026-12-23"), "2026-12-23")
+        self.assertEqual(cut.valid_date_folder("2026-13-01"), "")
+        self.assertEqual(cut.valid_date_folder("20261223"), "")
+        self.assertEqual(cut.valid_date_folder(None), "")
+
+    def test_ensure_date_folder_reuses_or_creates_under_member(self):
+        calls = []
+
+        def existing(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append((method, urllib.parse.unquote(url), data))
+            return 200, json.dumps({"files": [{"id": "date1", "name": "2026-12-21"}]}).encode(), {}
+
+        self.assertEqual(cut.ensure_date_folder("tok", "mem1", "2026-12-21", http=existing), "date1")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("name = '2026-12-21'", calls[0][1])
+        self.assertIn("'mem1' in parents", calls[0][1])
+        self.assertIn("mimeType = 'application/vnd.google-apps.folder'", calls[0][1])
+
+        created = []
+
+        def create(url, method="GET", headers=None, data=None, timeout=60):
+            created.append((method, urllib.parse.unquote(url), data))
+            if method == "GET":
+                return 200, json.dumps({"files": []}).encode(), {}
+            body = json.loads(data.decode())
+            self.assertEqual(body["name"], "2026-12-22")
+            self.assertEqual(body["parents"], ["mem1"])
+            self.assertEqual(body["mimeType"], "application/vnd.google-apps.folder")
+            return 200, json.dumps({"id": "date2"}).encode(), {}
+
+        self.assertEqual(
+            cut.ensure_date_folder("tok", "mem1", "", {"publishDate": "2026-12-22 20:00:00"}, http=create),
+            "date2",
+        )
+        self.assertEqual([c[0] for c in created], ["GET", "POST"])
+
 
 class DmTests(unittest.TestCase):
     def test_build_dm_payload_links_and_ranges(self):
@@ -618,7 +663,7 @@ class RunFlowTests(unittest.TestCase):
         self.assertIn("00:02:30 기준 직전 120초", text)
         self.assertIn("drive.google.com/file/d/f1/view", text)
 
-    def test_run_uploads_into_member_subfolder(self):
+    def test_run_uploads_into_member_date_subfolder(self):
         upload_meta = []
         dm_calls = []
 
@@ -637,6 +682,8 @@ class RunFlowTests(unittest.TestCase):
                     return 200, json.dumps({"files": [{"id": "rootFolder", "name": cut.DRIVE_FOLDER_NAME}]}).encode(), {}
                 if "name = '아라하시 타비'" in q and "'rootFolder' in parents" in q:
                     return 200, json.dumps({"files": [{"id": "memberFolder", "name": "아라하시 타비"}]}).encode(), {}
+                if "name = '2026-12-21'" in q and "'memberFolder' in parents" in q:
+                    return 200, json.dumps({"files": [{"id": "dateFolder", "name": "2026-12-21"}]}).encode(), {}
             return 500, b"", {}
 
         meta = {"videoNo": 16778353, "videoTitle": "FANFARE", "duration": 683, "videoId": "vid", "inKey": "key"}
@@ -655,8 +702,53 @@ class RunFlowTests(unittest.TestCase):
         self.assertEqual(len(upload_meta), 2)
         for auth, metadata in upload_meta:
             self.assertEqual(auth, "Bearer tok-primary")
-            self.assertEqual(metadata["parents"], ["memberFolder"])
+            self.assertEqual(metadata["parents"], ["dateFolder"], "멤버 폴더 아래 YYYY-MM-DD 날짜 폴더에 올린다")
         self.assertIn("yongjiarc@gmail.com", dm_calls[0]["embeds"][0]["description"])
+
+    def test_run_uses_publish_date_folder_when_broadcast_date_missing(self):
+        folder_queries = []
+        upload_meta = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if "uploadType=resumable" in url:
+                upload_meta.append(json.loads(data.decode()))
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            if url == "https://upload.example/s1":
+                return 200, json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode(), {}
+            if method == "GET" and "/files?q=" in url:
+                q = urllib.parse.unquote(url)
+                folder_queries.append(q)
+                if "'root' in parents" in q:
+                    return 200, json.dumps({"files": [{"id": "rootFolder"}]}).encode(), {}
+                if "name = '아라하시 타비'" in q:
+                    return 200, json.dumps({"files": [{"id": "memberFolder"}]}).encode(), {}
+                if "name = '2026-12-20'" in q and "'memberFolder' in parents" in q:
+                    return 200, json.dumps({"files": [{"id": "dateFolder"}]}).encode(), {}
+            return 500, b"", {}
+
+        meta = {
+            "videoNo": 16778353,
+            "videoTitle": "FANFARE",
+            "duration": 683,
+            "videoId": "vid",
+            "inKey": "key",
+            "publishDate": "2026-12-20 21:00:00",
+        }
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+             mock.patch.object(cut, "fetch_playback", return_value=playback_json()):
+            out = cut.run(
+                self._env(BROADCAST_DATE=""),
+                runner=self._fake_runner,
+                http=fake_http,
+                token_getter=lambda *a, **k: "tok-primary",
+                quota_getter=lambda *a, **k: {"email": "yongjiarc@gmail.com", "limit": 1, "usage": 0, "free": 15 * 1024**3},
+                dm_sender=lambda *a, **k: True,
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(upload_meta), 2)
+        for metadata in upload_meta:
+            self.assertEqual(metadata["parents"], ["dateFolder"])
+        self.assertTrue(any("name = '2026-12-20'" in q for q in folder_queries))
 
     def test_run_without_member_name_uploads_to_root_folder(self):
         upload_meta = []
@@ -689,9 +781,10 @@ class RunFlowTests(unittest.TestCase):
         for metadata in upload_meta:
             self.assertEqual(metadata["parents"], ["rootFolder"])
 
-    def test_run_backup_drive_also_uses_member_subfolder(self):
+    def test_run_backup_drive_also_uses_member_date_subfolder(self):
         upload_meta = []
         folder_auths = []
+        folder_queries = []
 
         def fake_http(url, method="GET", headers=None, data=None, timeout=60):
             auth = (headers or {}).get("Authorization", "")
@@ -703,9 +796,12 @@ class RunFlowTests(unittest.TestCase):
             if method == "GET" and "/files?q=" in url:
                 folder_auths.append(auth)
                 q = urllib.parse.unquote(url)
+                folder_queries.append(q)
                 if "mimeType = 'application/vnd.google-apps.folder'" in q:
                     if "'root' in parents" in q:
                         return 200, json.dumps({"files": [{"id": "rootFolder"}]}).encode(), {}
+                    if "name = '2026-12-21'" in q and "'memberFolder' in parents" in q:
+                        return 200, json.dumps({"files": [{"id": "dateFolder"}]}).encode(), {}
                     return 200, json.dumps({"files": [{"id": "memberFolder"}]}).encode(), {}
             return 500, b"", {}
 
@@ -728,9 +824,11 @@ class RunFlowTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["uploaded"], 2)
         self.assertEqual([c[0] for c in upload_meta], ["Bearer tok-backup", "Bearer tok-backup"])
-        self.assertEqual([m["parents"] for _, m in upload_meta], [["memberFolder"], ["memberFolder"]])
+        self.assertEqual([m["parents"] for _, m in upload_meta], [["dateFolder"], ["dateFolder"]])
         self.assertTrue(folder_auths)
         self.assertTrue(all(a == "Bearer tok-backup" for a in folder_auths))
+        self.assertTrue(any("name = '아라하시 타비'" in q and "'rootFolder' in parents" in q for q in folder_queries))
+        self.assertTrue(any("name = '2026-12-21'" in q and "'memberFolder' in parents" in q for q in folder_queries))
 
     def test_run_dry_run_skips_upload(self):
         meta = {"duration": 683}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """치지직 다시보기에서 구간(마지막 10분 · 클립)을 잘라 구글 드라이브에 올리고 디스코드 DM으로 알린다.
 
-같은 구간의 리플레이 채팅도 내려받아 같은 멤버 폴더에 `<영상 파일명>_채팅.txt` 로 함께 저장한다.
+같은 구간의 리플레이 채팅도 내려받아 같은 멤버·날짜 폴더(치지직 방종녹화 / 멤버 / YYYY-MM-DD)에
+`<영상 파일명>_채팅.txt` 로 함께 저장한다.
 (채팅 API 실패·0건·업로드 실패는 경고 로그만 남기고 영상 mp4 저장을 막지 않는다.)
 
 GitHub Actions `.github/workflows/cut.yml` (workflow_dispatch) 에서 돈다.
@@ -34,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 CHZZK_API = "https://api.chzzk.naver.com"
 NAVER_PLAYBACK = "https://apis.naver.com/neonplayer/vodplay/v2/playback/{video_id}?key={in_key}"
@@ -42,6 +44,7 @@ OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 DRIVE_FOLDER_NAME = "치지직 방종녹화"
+KST = timezone(timedelta(hours=9))
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -998,6 +1001,38 @@ def ensure_member_folder(access_token, root_folder_id, member_name, http=http_re
     return ensure_folder(access_token, name=name, parent_id=root_folder_id, http=http)
 
 
+def valid_date_folder(value):
+    """YYYY-MM-DD 형식의 실제 날짜면 그대로, 아니면 ""."""
+    s = str(value or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return ""
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return s
+
+
+def date_folder_name(broadcast_date="", meta=None):
+    """멤버 폴더 아래에 만들 날짜 폴더 이름 (YYYY-MM-DD, KST 기준).
+    방송 날짜(BROADCAST_DATE) → 영상 게시일(publishDate) → KST 오늘 날짜 순으로 고른다."""
+    date = valid_date_folder(broadcast_date)
+    if date:
+        return date
+    if isinstance(meta, dict):
+        publish = str(meta.get("publishDate") or meta.get("openDate") or "").strip()
+        date = valid_date_folder(publish[:10])
+        if date:
+            return date
+    return datetime.now(KST).strftime("%Y-%m-%d")
+
+
+def ensure_date_folder(access_token, member_folder_id, broadcast_date="", meta=None, http=http_request):
+    """멤버 폴더 아래에 날짜 폴더(YYYY-MM-DD)를 찾거나 만들어 그 id 를 돌려준다."""
+    name = date_folder_name(broadcast_date, meta)
+    return ensure_folder(access_token, name=name, parent_id=member_folder_id, http=http)
+
+
 def upload_file_resumable(access_token, file_path, name, folder_id=None, http=http_request, chunk_size=UPLOAD_CHUNK, app_properties=None):
     """Drive resumable upload. 파일을 조각내 올리고 {id,name,webViewLink,size,md5Checksum} 를 돌려준다."""
     size = os.path.getsize(file_path)
@@ -1309,6 +1344,10 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
         root_folder_id = ensure_folder(account["token"], http=http)
         folder_id = ensure_member_folder(account["token"], root_folder_id, member_name, http=http)
         folder_label = member_folder_name(member_name)
+        if folder_label:
+            date_label = date_folder_name(broadcast_date, meta)
+            folder_id = ensure_date_folder(account["token"], folder_id, broadcast_date, meta=meta, http=http)
+            folder_label = f"{folder_label} / {date_label}"
         log(f"저장 폴더: {DRIVE_FOLDER_NAME} / {folder_label}" if folder_label else f"저장 폴더: {DRIVE_FOLDER_NAME}")
 
         for job, path, source in extracted:

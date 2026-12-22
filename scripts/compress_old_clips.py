@@ -5,7 +5,8 @@ GitHub Actions `.github/workflows/compress-old-clips.yml` 에서 매일 04:00 KS
 
 규칙
   · 기본 드라이브(yongjiarc@gmail.com)와 설정돼 있으면 예비 드라이브(tabilove.0907.bboong@gmail.com)의
-    최상단 `치지직 방종녹화` 폴더 및 그 하위 멤버 폴더들 안의 `.mp4` 만 스캔한다.
+    최상단 `치지직 방종녹화` 폴더 및 그 하위 멤버 폴더·멤버별 날짜 폴더(YYYY-MM-DD)를 재귀적으로 훑어
+    안의 `.mp4` 만 스캔한다.
     `X` · `YouTube` · `Instagram` 등 다른 최상단 폴더는 절대 건드리지 않는다.
   · 전체녹화(파일명에 `마지막10분` · `방종녹화` · `전체녹화` 포함)는 건너뛰고 클립만 압축한다.
   · `createdTime` 기준 `days`(기본 3일 = 72시간) 이상 지난 파일만 대상으로 한다.
@@ -58,7 +59,8 @@ EST_SAVING_LOW = 0.40
 EST_SAVING_HIGH = 0.65
 SKIP_FOLDER_NAMES = {"x", "youtube", "instagram"}
 FULL_RECORDING_MARKERS = ("마지막10분", "방종녹화", "전체녹화")
-MAX_FOLDERS = 500
+# 멤버 폴더 아래 날짜 폴더(YYYY-MM-DD)가 매일 생겨 폴더 수가 꾸준히 늘어나므로 넉넉히 둔다.
+MAX_FOLDERS = 3000
 MAX_FILES = 5000
 
 
@@ -294,7 +296,7 @@ def list_folder_children(access_token, folder_id, http=cut.http_request):
 
 
 def scan_account_tree(access_token, http=cut.http_request):
-    """`치지직 방종녹화` 최상단 폴더와 그 하위 폴더들만 훑는다.
+    """`치지직 방종녹화` 최상단 폴더와 그 하위 폴더들(멤버 → YYYY-MM-DD 날짜 폴더까지)을 재귀적으로 훑는다.
     다른 최상단 폴더(X · YouTube · Instagram 등)는 아예 열지 않는다."""
     root_id = cut.find_folder(access_token, DRIVE_FOLDER_NAME, parent_id="root", http=http)
     if not root_id:

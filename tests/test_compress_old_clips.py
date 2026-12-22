@@ -325,6 +325,34 @@ class RunFlowTests(unittest.TestCase):
         self.assertIn("yongjiarc@gmail.com", desc)
         self.assertIn("tabilove.0907.bboong@gmail.com", desc)
 
+    def test_run_scans_member_date_subfolders_recursively(self):
+        drive = FakeDrive({
+            "tok-primary": {"rootF": [], "folderTabi": [], "dateOld": [], "dateYoung": []},
+            "tok-backup": {"rootF": []},
+        })
+        drive.add_clip("tok-primary", "rootF", {"id": "folderTabi", "name": "아라하시 타비", "mimeType": "application/vnd.google-apps.folder"})
+        drive.add_clip("tok-primary", "folderTabi", {"id": "dateOld", "name": "2026-12-21", "mimeType": "application/vnd.google-apps.folder"})
+        drive.add_clip("tok-primary", "folderTabi", {"id": "dateYoung", "name": "2026-12-24", "mimeType": "application/vnd.google-apps.folder"})
+        drive.add_clip("tok-primary", "dateOld", clip_info("nestedOld", "아라하시 타비 2026-12-21 클립 00-00-30~00-02-30.mp4", days_ago=5, size=10000))
+        drive.add_clip("tok-primary", "dateOld", clip_info("nestedTxt", "아라하시 타비 2026-12-21 클립 00-00-30~00-02-30_채팅.txt", days_ago=5, mime="text/plain"))
+        drive.add_clip("tok-primary", "dateOld", clip_info("nestedFull", "아라하시 타비 2026-12-21 마지막10분 00-00-30~00-10-30.mp4", days_ago=5, size=50000))
+        drive.add_clip("tok-primary", "dateYoung", clip_info("nestedYoung", "아라하시 타비 2026-12-24 클립 00-00-30~00-02-30.mp4", days_ago=1, size=10000))
+
+        out, downloads, _ = self._run(drive)
+
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["scanned"], 4, "멤버 폴더 안 날짜 폴더(2026-12-21 · 2026-12-24)까지 재귀 스캔")
+        self.assertEqual(out["targets"], 1, "3일 지난 클립만 — 전체녹화·txt·아직 어린 클립은 제외")
+        self.assertEqual([f for _, f in downloads], ["nestedOld"])
+        uploaded = list(drive.uploaded.values())
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0]["parents"], ["dateOld"], "압축본은 원본이 있던 날짜 폴더에 올린다")
+        self.assertEqual(uploaded[0]["name"], "아라하시 타비 2026-12-21 클립 00-00-30~00-02-30 [압축].mp4")
+        self.assertEqual(drive.trashed, ["nestedOld"])
+        queried = " ".join(q for _, q in drive.list_queries)
+        self.assertIn("'dateOld' in parents", queried)
+        self.assertIn("'dateYoung' in parents", queried)
+
     def test_run_skips_when_saving_is_under_15_percent(self):
         drive = self._drive()
 
