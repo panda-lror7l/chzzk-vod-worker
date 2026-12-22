@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""X(트위터) 게시물 영상을 최고 화질로 구글 드라이브 최상단 X 폴더에 저장하고 디스코드 DM으로 알린다.
+"""X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질로 구글 드라이브 최상위 폴더에 저장하고 디스코드 DM으로 알린다.
 
 GitHub Actions `.github/workflows/save-video.yml` (workflow_dispatch) 에서 돈다.
 
 입력 (환경변수)
-  URL                 X/트위터 게시물 주소 (x.com/.../status/..., twitter.com, fxtwitter 등)
-  FILE_NAME           저장할 파일 이름 (선택, 생략 시 @작성자 날짜 요약.mp4)
-  FOLDER              드라이브 최상단 폴더 이름 (기본 X)
+  PLATFORM            x | chzzk | youtube | instagram (비우면 URL로 자동 판별, 기본 x)
+  URL                 영상 게시물 주소
+  FILE_NAME           저장할 파일 이름 (선택, 생략 시 플랫폼별 자동 이름)
+  FOLDER              드라이브 최상위 폴더 이름 (비우면 플랫폼별 기본 폴더)
   DISCORD_USER_ID     결과를 DM으로 받을 디스코드 사용자 ID
   DISCORD_BOT_TOKEN   개인 봇(panda) 토큰
   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
@@ -29,7 +30,10 @@ from datetime import datetime, timedelta, timezone
 import cut
 
 FX_API = "https://api.fxtwitter.com"
+CHZZK_CLIP_API = "https://api.chzzk.naver.com/service/v1/play-info/clip/{clip_uid}"
+NAVER_PLAYBACK = "https://apis.naver.com/neonplayer/vodplay/v2/playback/{video_id}?key={in_key}"
 DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/{folder_id}"
+DEFAULT_PLATFORM = "x"
 DEFAULT_FOLDER = "X"
 KST = timezone(timedelta(hours=9))
 X_HOSTS = {
@@ -43,6 +47,36 @@ X_HOSTS = {
 URL_RE = re.compile(r"https?://\S+")
 DIM_RE = re.compile(r"/(\d{2,5})x(\d{2,5})/")
 MAX_SNIPPET = 40
+YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+CHZZK_CLIP_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
+INSTAGRAM_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{5,30}$")
+YTDLP_MODULE = "yt_dlp"
+# -S 가 1080p 에 가장 가까운 화질·mp4·m4a 를 먼저 고르고, 세로 영상(720x1280 등)도 그대로 잡는다.
+YTDLP_FORMAT = "bv*+ba/b"
+YTDLP_SORT = "res:1080,ext:mp4:m4a"
+
+PLATFORMS = {
+    "x": {
+        "label": "X (트위터)",
+        "folder": "X",
+        "hint": "`https://x.com/사용자/status/숫자` 같은 X 게시물 주소를 넣어 주세요.",
+    },
+    "chzzk": {
+        "label": "치지직 클립",
+        "folder": "치지직 클립",
+        "hint": "`https://chzzk.naver.com/clips/클립ID` 같은 치지직 클립 주소를 넣어 주세요.",
+    },
+    "youtube": {
+        "label": "유튜브",
+        "folder": "YouTube",
+        "hint": "`youtube.com/watch?v=…` · `youtu.be/…` · `youtube.com/shorts/…` 같은 유튜브 주소를 넣어 주세요.",
+    },
+    "instagram": {
+        "label": "인스타그램",
+        "folder": "Instagram",
+        "hint": "`instagram.com/reel/…` · `instagram.com/p/…` 같은 인스타그램 주소를 넣어 주세요.",
+    },
+}
 
 
 class SaveVideoError(Exception):
@@ -57,13 +91,18 @@ def log(msg):
     print("[save-video] " + str(msg), flush=True)
 
 
-def parse_x_status_url(raw):
-    """X/트위터 게시물 주소에서 {username, id, url} 을 꺼낸다. 잘못된 주소면 None."""
+# ---------------------------------------------------------------- 플랫폼·주소
+
+
+def normalize_platform_code(value):
+    code = str(value or "").strip().lower()
+    return code if code in PLATFORMS else ""
+
+
+def _split_url(raw):
     text = str(raw or "").strip()
     if not text:
         return None
-    if re.fullmatch(r"\d{5,25}", text):
-        return {"username": "", "id": text, "url": f"https://x.com/i/status/{text}"}
     if not re.match(r"^https?://", text, re.I):
         text = "https://" + text
     try:
@@ -74,6 +113,20 @@ def parse_x_status_url(raw):
     for prefix in ("www.", "mobile.", "m."):
         if host.startswith(prefix):
             host = host[len(prefix):]
+    return parts, host
+
+
+def parse_x_status_url(raw):
+    """X/트위터 게시물 주소에서 {username, id, url} 을 꺼낸다. 잘못된 주소면 None."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{5,25}", text):
+        return {"username": "", "id": text, "url": f"https://x.com/i/status/{text}"}
+    split = _split_url(text)
+    if not split:
+        return None
+    parts, host = split
     if host not in X_HOSTS:
         return None
     segs = [s for s in parts.path.split("/") if s]
@@ -92,6 +145,112 @@ def parse_x_status_url(raw):
         username = ""
     url = f"https://x.com/{username}/status/{status_id}" if username else f"https://x.com/i/status/{status_id}"
     return {"username": username, "id": status_id, "url": url}
+
+
+def parse_chzzk_clip_url(raw):
+    """치지직 클립 주소 -> {clip_uid, url}. 쿼리·슬래시는 정리한다."""
+    split = _split_url(raw)
+    if not split:
+        return None
+    parts, host = split
+    if host != "chzzk.naver.com":
+        return None
+    segs = [s for s in parts.path.split("/") if s]
+    if len(segs) < 2 or segs[0].lower() != "clips":
+        return None
+    uid = segs[1]
+    if not CHZZK_CLIP_RE.fullmatch(uid):
+        return None
+    return {"clip_uid": uid, "url": f"https://chzzk.naver.com/clips/{uid}"}
+
+
+def parse_youtube_url(raw):
+    """유튜브 watch·youtu.be·shorts·m.youtube.com 주소 -> {id, kind, url}."""
+    split = _split_url(raw)
+    if not split:
+        return None
+    parts, host = split
+    segs = [s for s in parts.path.split("/") if s]
+    if host == "youtu.be":
+        vid = segs[0] if segs else ""
+        if YOUTUBE_ID_RE.fullmatch(vid):
+            return {"id": vid, "kind": "watch", "url": f"https://www.youtube.com/watch?v={vid}"}
+        return None
+    if host == "music.youtube.com":
+        host = "youtube.com"
+    if host not in ("youtube.com", "youtube-nocookie.com"):
+        return None
+    head = segs[0].lower() if segs else ""
+    if head == "watch":
+        query = urllib.parse.parse_qs(parts.query)
+        vid = (query.get("v") or [""])[0]
+        if YOUTUBE_ID_RE.fullmatch(vid):
+            return {"id": vid, "kind": "watch", "url": f"https://www.youtube.com/watch?v={vid}"}
+        return None
+    if head in ("shorts", "live") and len(segs) >= 2:
+        vid = segs[1]
+        if YOUTUBE_ID_RE.fullmatch(vid):
+            if head == "shorts":
+                return {"id": vid, "kind": "shorts", "url": f"https://www.youtube.com/shorts/{vid}"}
+            return {"id": vid, "kind": "watch", "url": f"https://www.youtube.com/watch?v={vid}"}
+    return None
+
+
+def parse_instagram_url(raw):
+    """인스타그램 reel·reels·p 주소 -> {shortcode, kind, url}."""
+    split = _split_url(raw)
+    if not split:
+        return None
+    parts, host = split
+    if host != "instagram.com":
+        return None
+    segs = [s for s in parts.path.split("/") if s]
+    if len(segs) < 2:
+        return None
+    head = segs[0].lower()
+    if head not in ("reel", "reels", "p"):
+        return None
+    code = segs[1]
+    if not INSTAGRAM_CODE_RE.fullmatch(code):
+        return None
+    kind = "p" if head == "p" else "reel"
+    return {"shortcode": code, "kind": kind, "url": f"https://www.instagram.com/{kind}/{code}/"}
+
+
+def detect_platform(raw_url):
+    for code, parser in (
+        ("chzzk", parse_chzzk_clip_url),
+        ("youtube", parse_youtube_url),
+        ("instagram", parse_instagram_url),
+        ("x", parse_x_status_url),
+    ):
+        if parser(raw_url):
+            return code
+    return ""
+
+
+def resolve_platform(value, raw_url=""):
+    code = str(value or "").strip().lower()
+    if code:
+        if code not in PLATFORMS:
+            raise SaveVideoError(f"지원하지 않는 플랫폼이에요: {code}")
+        return code
+    return detect_platform(raw_url) or DEFAULT_PLATFORM
+
+
+def parse_platform_url(platform, raw_url):
+    if platform == "x":
+        return parse_x_status_url(raw_url)
+    if platform == "chzzk":
+        return parse_chzzk_clip_url(raw_url)
+    if platform == "youtube":
+        return parse_youtube_url(raw_url)
+    if platform == "instagram":
+        return parse_instagram_url(raw_url)
+    return None
+
+
+# ---------------------------------------------------------------- X(트위터)
 
 
 def fetch_tweet(target, http=cut.http_request):
@@ -222,6 +381,285 @@ def collect_videos(tweet):
     return out
 
 
+# ---------------------------------------------------------------- 치지직 클립
+
+
+def fetch_chzzk_clip(target, http=cut.http_request):
+    """치지직 공개 클립 API 에서 클립 정보를 읽는다."""
+    uid = str(target.get("clip_uid") or "").strip()
+    status, body, _ = http(
+        CHZZK_CLIP_API.format(clip_uid=urllib.parse.quote(uid)),
+        headers={
+            "User-Agent": cut.USER_AGENT,
+            "Referer": f"https://chzzk.naver.com/clips/{uid}",
+            "Accept": "application/json",
+        },
+        timeout=30,
+    )
+    data = cut.parse_json(body)
+    if status == 200 and isinstance(data, dict) and data.get("code") == 200 and isinstance(data.get("content"), dict):
+        content = data["content"]
+        if content.get("adult") and str(content.get("userAdultStatus") or "") == "NOT_LOGIN_USER":
+            raise SaveVideoError("성인 인증이 필요한 치지직 클립이라 로그인 없이 내려받을 수 없어요.")
+        if not content.get("videoId") or not content.get("inKey"):
+            raise SaveVideoError("치지직 클립 재생 정보가 아직 준비되지 않았어요. 잠시 뒤 다시 시도해 주세요.")
+        return content
+    if status == 404 or (isinstance(data, dict) and data.get("code") == 404):
+        raise SaveVideoError("치지직 클립을 찾지 못했어요 — 삭제됐거나 비공개 클립일 수 있어요.")
+    raise SaveVideoError(f"치지직 클립 정보를 불러오지 못했어요 (http {status}).")
+
+
+def fetch_chzzk_playback(clip, http=cut.http_request):
+    video_id = str(clip.get("videoId") or "").strip()
+    in_key = str(clip.get("inKey") or "").strip()
+    if not video_id or not in_key:
+        raise SaveVideoError("치지직 클립 재생 정보가 아직 준비되지 않았어요. 잠시 뒤 다시 시도해 주세요.")
+    status, body, _ = http(
+        NAVER_PLAYBACK.format(video_id=urllib.parse.quote(video_id), in_key=urllib.parse.quote(in_key)),
+        headers={"User-Agent": cut.USER_AGENT, "Referer": "https://chzzk.naver.com/"},
+        timeout=30,
+    )
+    if status != 200:
+        raise SaveVideoError(f"치지직 클립 재생 정보를 불러오지 못했어요 (http {status}).")
+    data = cut.parse_json(body)
+    if not isinstance(data, dict):
+        raise SaveVideoError("치지직 클립 재생 정보 형식이 달라요.")
+    return data
+
+
+def _int_or_zero(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def pick_chzzk_source(playback):
+    """치지직 재생 정보(period/adaptationSet/representation)에서 최고 화질 mp4, 없으면 HLS."""
+    if not isinstance(playback, dict):
+        return None
+    mp4, hls = [], []
+    for period in playback.get("period") or []:
+        if not isinstance(period, dict):
+            continue
+        for adaptation in period.get("adaptationSet") or []:
+            if not isinstance(adaptation, dict):
+                continue
+            adaptation_mime = str(adaptation.get("mimeType") or "").lower()
+            for rep in adaptation.get("representation") or []:
+                if not isinstance(rep, dict):
+                    continue
+                mime = str(rep.get("mimeType") or adaptation_mime).lower()
+                if mime and "video" not in mime and "mp2t" not in mime:
+                    continue
+                width = _int_or_zero(rep.get("width"))
+                height = _int_or_zero(rep.get("height"))
+                quality = min([v for v in (width, height) if v > 0] or [0])
+                base_url = ""
+                bases = rep.get("baseURL") or []
+                if isinstance(bases, list) and bases and isinstance(bases[0], dict):
+                    base_url = str(bases[0].get("value") or "")
+                attrs = rep.get("otherAttributes") or {}
+                m3u = str(attrs.get("m3u") or "") if isinstance(attrs, dict) else ""
+                if base_url and ("video/mp4" in mime or urllib.parse.urlsplit(base_url).path.lower().endswith(".mp4")):
+                    mp4.append({"kind": "mp4", "url": base_url, "height": quality or height})
+                elif m3u:
+                    hls.append({"kind": "hls", "url": m3u, "height": quality or height})
+    candidates = mp4 + hls
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: (-c["height"], 0 if c["kind"] == "mp4" else 1))
+    return candidates[0]
+
+
+# ---------------------------------------------------------------- yt-dlp (유튜브·인스타그램)
+
+
+def _run_process(cmd, runner=subprocess.run, timeout=None):
+    try:
+        return runner(cmd, capture_output=True, timeout=timeout)
+    except TypeError:
+        return runner(cmd, capture_output=True)
+    except subprocess.TimeoutExpired:
+        raise SaveVideoError("영상을 내려받다가 시간이 너무 오래 걸려 멈췄어요.")
+
+
+def _proc_text(proc):
+    stdout = getattr(proc, "stdout", "") or ""
+    stderr = getattr(proc, "stderr", "") or ""
+    out_text = stdout if isinstance(stdout, str) else stdout.decode("utf-8", "replace")
+    err_text = stderr if isinstance(stderr, str) else stderr.decode("utf-8", "replace")
+    return out_text, err_text
+
+
+def _ytdlp_reason(proc):
+    out_text, err_text = _proc_text(proc)
+    lines = [ln.strip() for ln in (err_text + "\n" + out_text).splitlines() if ln.strip()]
+    for line in reversed(lines):
+        if line.upper().startswith("ERROR:"):
+            return line
+    return lines[-1] if lines else ""
+
+
+def ytdlp_error_message(proc, platform=""):
+    """yt-dlp 실패 출력 -> 알아보기 쉬운 한국어 안내."""
+    reason = _ytdlp_reason(proc)
+    low = reason.lower()
+    is_youtube = platform == "youtube" or "youtube" in low
+    is_instagram = platform == "instagram" or "instagram" in low
+    if is_youtube:
+        if "not a bot" in low or "sign in to confirm" in low or "confirm you" in low:
+            return "유튜브가 봇 확인(로그인)을 요구해서 서버에서는 내려받지 못했어요. 잠시 뒤 다시 시도하거나 다른 영상으로 시도해 주세요."
+        if any(
+            key in low
+            for key in (
+                "video unavailable",
+                "private video",
+                "has been removed",
+                "age-restricted",
+                "members-only",
+                "this video is not available",
+            )
+        ):
+            return "유튜브 영상을 볼 수 없어요 — 비공개·삭제·연령 제한 영상일 수 있어요."
+    if is_instagram:
+        if any(
+            key in low
+            for key in (
+                "empty media response",
+                "login required",
+                "sign in",
+                "rate-limit",
+                "rate limit",
+                "please wait",
+                "requested content is not available",
+                "not available in your country",
+                "checkpoint",
+            )
+        ):
+            return "인스타그램이 로그인 없이는 영상을 내려주지 않았어요 — 비공개 게시물이거나 일시적으로 막혔을 수 있어요."
+    short = re.sub(r"\s+", " ", reason)[:220]
+    if is_youtube:
+        return f"유튜브에서 영상을 내려받지 못했어요: {short}" if short else "유튜브에서 영상을 내려받지 못했어요."
+    if is_instagram:
+        return f"인스타그램에서 영상을 내려받지 못했어요: {short}" if short else "인스타그램에서 영상을 내려받지 못했어요."
+    return f"영상을 내려받지 못했어요: {short}" if short else "영상을 내려받지 못했어요."
+
+
+def probe_ytdlp(url, platform="", runner=subprocess.run, timeout=300):
+    """yt-dlp -J 로 영상 정보를 읽는다."""
+    cmd = [sys.executable, "-m", YTDLP_MODULE, "-J", "--no-playlist", "--no-warnings", url]
+    proc = _run_process(cmd, runner=runner, timeout=timeout)
+    if getattr(proc, "returncode", 1) != 0:
+        raise SaveVideoError(ytdlp_error_message(proc, platform))
+    out_text, _ = _proc_text(proc)
+    text = out_text.strip()
+    if not text:
+        raise SaveVideoError("영상 정보를 읽지 못했어요.")
+    data = None
+    try:
+        data = json.loads(text)
+    except Exception:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    data = json.loads(line)
+                    break
+                except Exception:
+                    continue
+    if not isinstance(data, dict):
+        raise SaveVideoError("영상 정보를 읽지 못했어요.")
+    return data
+
+
+def ffprobe_video_size(path, runner=subprocess.run):
+    """(width, height) 를 돌려준다. 읽지 못하면 (0, 0)."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "json",
+        path,
+    ]
+    try:
+        proc = runner(cmd, capture_output=True, timeout=60)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    if getattr(proc, "returncode", 1) != 0:
+        return 0, 0
+    raw = getattr(proc, "stdout", b"") or b""
+    data = cut.parse_json(raw if isinstance(raw, bytes) else str(raw).encode("utf-8"))
+    streams = (data or {}).get("streams") or []
+    if not streams or not isinstance(streams[0], dict):
+        return 0, 0
+    return _int_or_zero(streams[0].get("width")), _int_or_zero(streams[0].get("height"))
+
+
+def quality_pixels(width, height):
+    """화질 라벨에 쓸 짧은 쪽 픽셀(세로 영상 720x1280 -> 720)."""
+    w, h = _int_or_zero(width), _int_or_zero(height)
+    if w > 0 and h > 0:
+        return min(w, h)
+    return h or w
+
+
+def download_ytdlp(url, dest_dir, base_name, platform="", runner=subprocess.run, timeout=3600):
+    """yt-dlp 로 1080p 이하 최고 화질 mp4 를 받아 (size, path, quality_height) 를 돌려준다."""
+    template = os.path.join(dest_dir, base_name + ".%(ext)s")
+    cmd = [
+        sys.executable,
+        "-m",
+        YTDLP_MODULE,
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "-f",
+        YTDLP_FORMAT,
+        "-S",
+        YTDLP_SORT,
+        "--merge-output-format",
+        "mp4",
+        "--remux-video",
+        "mp4",
+        "-o",
+        template,
+        "--print",
+        "after_move:filepath",
+        url,
+    ]
+    proc = _run_process(cmd, runner=runner, timeout=timeout)
+    out_text, _ = _proc_text(proc)
+    file_path = ""
+    for line in reversed([ln.strip() for ln in out_text.splitlines() if ln.strip()]):
+        if os.path.exists(line):
+            file_path = line
+            break
+    if getattr(proc, "returncode", 1) != 0 or not file_path:
+        candidates = []
+        if os.path.isdir(dest_dir):
+            for entry in sorted(os.listdir(dest_dir)):
+                if entry.startswith(base_name + ".") and not entry.endswith((".part", ".ytdl", ".json")):
+                    candidates.append(os.path.join(dest_dir, entry))
+        if getattr(proc, "returncode", 1) == 0 and candidates:
+            file_path = candidates[0]
+        else:
+            raise SaveVideoError(ytdlp_error_message(proc, platform))
+    size = os.path.getsize(file_path)
+    if size <= 0:
+        raise SaveVideoError("내려받은 영상이 비어 있어요.")
+    width, height = ffprobe_video_size(file_path)
+    return size, file_path, quality_pixels(width, height)
+
+
+# ---------------------------------------------------------------- 파일 이름·DM
+
+
 def kst_date(created_at):
     """'Mon Dec 21 14:54:24 +0000 2026' 같은 시각 문자열 -> KST YYYY-MM-DD."""
     text = str(created_at or "").strip()
@@ -255,13 +693,18 @@ def safe_name(value, max_len=140):
     return s[:max_len].strip(" .")
 
 
+def _strip_mp4(name):
+    base = safe_name(name)
+    if base.lower().endswith(".mp4"):
+        base = base[:-4].strip(" .")
+    return base
+
+
 def build_filenames(tweet, count, custom_name=""):
     """저장할 파일 이름 목록. 여러 개면 끝에 번호를 붙인다."""
     author = (tweet or {}).get("author") or {}
     screen_name = str(author.get("screen_name") or "").strip().lstrip("@")
-    base = safe_name(custom_name)
-    if base.lower().endswith(".mp4"):
-        base = base[:-4].strip(" .")
+    base = _strip_mp4(custom_name)
     if not base:
         date = kst_date((tweet or {}).get("created_at"))
         snippet = tweet_snippet((tweet or {}).get("text"))
@@ -278,10 +721,50 @@ def build_filenames(tweet, count, custom_name=""):
     return names
 
 
-def normalize_folder_name(value):
+def build_chzzk_filename(clip, custom_name=""):
+    base = _strip_mp4(custom_name)
+    if not base:
+        channel = safe_name((clip.get("ownerChannel") or {}).get("channelName") or "", 40)
+        title = tweet_snippet(clip.get("contentTitle") or "", MAX_SNIPPET)
+        parts = [p for p in ("치지직", channel, title) if p]
+        if len(parts) == 1:
+            parts.append(str(clip.get("contentId") or clip.get("clipUID") or "clip"))
+        base = " ".join(parts)
+    return f"{safe_name(base) or '치지직 클립'}.mp4"
+
+
+def ytdlp_author_title(meta, platform):
+    meta = meta if isinstance(meta, dict) else {}
+    if platform == "youtube":
+        author = str(meta.get("uploader") or meta.get("channel") or meta.get("uploader_id") or "").strip()
+        title = str(meta.get("title") or "").strip()
+        return author, title
+    author = str(meta.get("uploader") or meta.get("channel") or "").strip()
+    caption = str(meta.get("description") or meta.get("title") or "").strip()
+    if caption.lower().startswith("video by "):
+        caption = caption[9:].strip()
+    return author, caption
+
+
+def build_ytdlp_filename(meta, platform, target, custom_name="", author="", title=""):
+    base = _strip_mp4(custom_name)
+    if not base:
+        clean_author = safe_name(author, 50)
+        clean_title = tweet_snippet(title, MAX_SNIPPET)
+        if platform == "youtube":
+            parts = [clean_author, clean_title]
+            fallback = f"YouTube {str((meta or {}).get('id') or target.get('id') or 'video')}"
+        else:
+            parts = ["인스타그램", clean_author or str(target.get("shortcode") or "reel"), clean_title]
+            fallback = f"인스타그램 {str((meta or {}).get('id') or target.get('shortcode') or 'video')}"
+        base = " ".join([p for p in parts if p]) or fallback
+    return f"{safe_name(base) or platform}.mp4"
+
+
+def normalize_folder_name(value, default=DEFAULT_FOLDER):
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", str(value or ""))
     s = re.sub(r"\s+", " ", s).strip(" .")
-    return s[:60].strip(" .") or DEFAULT_FOLDER
+    return s[:60].strip(" .") or default or DEFAULT_FOLDER
 
 
 def fmt_size(size):
@@ -298,6 +781,9 @@ def fmt_size(size):
 def quality_label(source):
     height = int((source or {}).get("height") or 0)
     return f"{height}p" if height > 0 else ""
+
+
+# ---------------------------------------------------------------- 다운로드
 
 
 def download_file(url, dest_path, opener=urllib.request.urlopen, timeout=300, chunk_size=1024 * 1024):
@@ -361,20 +847,31 @@ def download_media(source, dest_path, downloader=download_file, runner=subproces
     raise SaveVideoError("내려받을 영상 주소를 찾지 못했어요.")
 
 
+# ---------------------------------------------------------------- 디스코드 DM
+
+
 def build_dm_payload(info):
-    """info: {screen_name, author_name, tweet_url, tweet_text, results:[{name, link, size, quality}], drive_email, folder_name, folder_link, failed}"""
-    screen_name = str(info.get("screen_name") or "").strip()
-    tweet_url = str(info.get("tweet_url") or "")
+    """info: {platform, author, title, source_url, results:[{name, link, size, quality}], drive_email, folder_name, folder_link, failed}"""
+    platform = normalize_platform_code(info.get("platform")) or DEFAULT_PLATFORM
+    platform_info = PLATFORMS[platform]
+    screen_name = str(info.get("screen_name") or "").strip().lstrip("@")
+    author = str(info.get("author") or (f"@{screen_name}" if screen_name else "")).strip()
+    title = str(info.get("title") or "").strip()
+    source_url = str(info.get("source_url") or info.get("tweet_url") or "")
     results = info.get("results") or []
     failed = info.get("failed") or []
-    folder_name = str(info.get("folder_name") or DEFAULT_FOLDER)
+    folder_name = str(info.get("folder_name") or platform_info["folder"])
     folder_link = str(info.get("folder_link") or "")
     drive_email = str(info.get("drive_email") or "")
 
-    lines = []
-    if tweet_url:
-        who = f"@{screen_name}" if screen_name else "X 게시물"
-        lines.append(f"**게시물** · [{who}]({tweet_url})")
+    lines = [f"**플랫폼** · {platform_info['label']}"]
+    if source_url:
+        if platform == "x":
+            who = author or "X 게시물"
+            lines.append(f"**게시물** · [{who}]({source_url})")
+        else:
+            label = " · ".join([p for p in (author, title) if p])
+            lines.append(f"**원본** · [{label or '원본 링크'}]({source_url})")
     storage = f"**저장처** · `{drive_email}`" if drive_email else "**저장처**"
     if folder_link:
         lines.append(f"{storage} · [{folder_name} 폴더]({folder_link})")
@@ -389,9 +886,14 @@ def build_dm_payload(info):
         lines.append("")
         for reason in failed:
             lines.append(f"❌ {reason}")
+
+    if author:
+        title_text = f"📥 영상저장 완료 · {author}" if platform == "x" else f"📥 영상저장 완료 · {platform_info['label']} · {author}"
+    else:
+        title_text = f"📥 영상저장 완료 · {platform_info['label']}"
     embed = {
-        "title": f"📥 영상저장 완료 · @{screen_name}" if screen_name else "📥 영상저장 완료",
-        "url": results[0]["link"] if results and results[0].get("link") else tweet_url or None,
+        "title": title_text[:256],
+        "url": results[0]["link"] if results and results[0].get("link") else source_url or None,
         "color": 0x5865F2 if not failed else 0xED4245,
         "description": "\n".join(lines)[:4000],
         "footer": {"text": "영상저장 · chzzk-vod-worker"},
@@ -399,12 +901,14 @@ def build_dm_payload(info):
     return {"embeds": [embed], "allowed_mentions": {"parse": []}}
 
 
-def build_error_payload(tweet_url, reason):
+def build_error_payload(source_url, reason, platform=DEFAULT_PLATFORM):
+    code = normalize_platform_code(platform) or DEFAULT_PLATFORM
+    label = PLATFORMS[code]["label"]
     return {
         "embeds": [
             {
-                "title": "❌ 영상저장 실패",
-                "url": tweet_url or None,
+                "title": f"❌ 영상저장 실패 · {label}",
+                "url": source_url or None,
                 "color": 0xED4245,
                 "description": f"• {str(reason)[:1000]}",
                 "footer": {"text": "영상저장 · chzzk-vod-worker"},
@@ -412,6 +916,9 @@ def build_error_payload(tweet_url, reason):
         ],
         "allowed_mentions": {"parse": []},
     }
+
+
+# ---------------------------------------------------------------- 실행
 
 
 def run(
@@ -429,36 +936,74 @@ def run(
     dm_sender = dm_sender or cut.send_dm
 
     raw_url = str(env_obj.get("URL") or "").strip()
-    target = parse_x_status_url(raw_url)
+    platform = resolve_platform(env_obj.get("PLATFORM"), raw_url)
+    platform_info = PLATFORMS[platform]
+    target = parse_platform_url(platform, raw_url)
     if not target:
-        raise SaveVideoError("X 게시물 주소를 찾지 못했어요.")
+        raise SaveVideoError(f"{platform_info['hint']} (링크를 찾지 못했어요)")
     custom_name = str(env_obj.get("FILE_NAME") or "").strip()
-    folder_name = normalize_folder_name(env_obj.get("FOLDER"))
+    folder_name = normalize_folder_name(env_obj.get("FOLDER"), default=platform_info["folder"])
     user_id = str(env_obj.get("DISCORD_USER_ID") or "").strip()
     bot_token = str(env_obj.get("DISCORD_BOT_TOKEN") or "").strip()
     dry_run = str(env_obj.get("DRY_RUN") or "").lower() in ("1", "true", "yes", "on")
 
-    tweet = fetch_tweet(target, http=http)
-    videos = collect_videos(tweet)
-    if not videos:
-        raise SaveVideoError("게시물에 저장할 영상·GIF가 없어요.")
+    source_url = target["url"]
+    author = ""
+    title = ""
+    items = []
 
-    author = tweet.get("author") or {}
-    screen_name = str(author.get("screen_name") or target.get("username") or "").strip().lstrip("@")
-    tweet_url = str(tweet.get("url") or target["url"])
-    names = build_filenames(tweet, len(videos), custom_name=custom_name)
-    log(f"게시물 {tweet_url} · 영상 {len(videos)}개 · {', '.join(names)}")
+    if platform == "x":
+        tweet = fetch_tweet(target, http=http)
+        videos = collect_videos(tweet)
+        if not videos:
+            raise SaveVideoError("게시물에 저장할 영상·GIF가 없어요.")
+        author_info = tweet.get("author") or {}
+        screen_name = str(author_info.get("screen_name") or target.get("username") or "").strip().lstrip("@")
+        author = f"@{screen_name}" if screen_name else ""
+        source_url = str(tweet.get("url") or target["url"])
+        names = build_filenames(tweet, len(videos), custom_name=custom_name)
+        items = [{"name": n, "source": v["source"]} for n, v in zip(names, videos)]
+        log(f"게시물 {source_url} · 영상 {len(videos)}개 · {', '.join(names)}")
+    elif platform == "chzzk":
+        clip = fetch_chzzk_clip(target, http=http)
+        playback = fetch_chzzk_playback(clip, http=http)
+        source = pick_chzzk_source(playback)
+        if not source:
+            raise SaveVideoError("치지직 클립에서 내려받을 영상 스트림을 찾지 못했어요.")
+        author = str((clip.get("ownerChannel") or {}).get("channelName") or "").strip()
+        title = str(clip.get("contentTitle") or "").strip()
+        name = build_chzzk_filename(clip, custom_name=custom_name)
+        items = [{"name": name, "source": source}]
+        log(f"클립 {source_url} · {title or name} · {name}")
+    elif platform in ("youtube", "instagram"):
+        meta = probe_ytdlp(source_url, platform=platform, runner=runner)
+        author, title = ytdlp_author_title(meta, platform)
+        source_url = str(meta.get("webpage_url") or source_url)
+        name = build_ytdlp_filename(meta, platform, target, custom_name=custom_name, author=author, title=title)
+        items = [{"name": name, "source": {"kind": "ytdlp", "url": source_url}}]
+        log(f"{platform_info['label']} {source_url} · {title or name} · {name}")
+    else:
+        raise SaveVideoError(f"지원하지 않는 플랫폼이에요: {platform}")
 
     results = []
     failures = []
-    with tempfile.TemporaryDirectory(prefix="x-video-") as workdir:
+    with tempfile.TemporaryDirectory(prefix=f"{platform}-video-") as workdir:
         downloaded = []
-        for name, item in zip(names, videos):
+        for item in items:
+            name = item["name"]
             source = item["source"]
-            dest = os.path.join(workdir, name)
             try:
-                size = download_media(source, dest, downloader=downloader, runner=runner)
-                downloaded.append((name, dest, source, size))
+                if source.get("kind") == "ytdlp":
+                    base = name[:-4] if name.lower().endswith(".mp4") else name
+                    size, actual_path, height = download_ytdlp(source["url"], workdir, base, platform=platform, runner=runner)
+                    source = dict(source)
+                    source["height"] = height
+                    actual_name = os.path.basename(actual_path)
+                    downloaded.append((actual_name, actual_path, source, size))
+                else:
+                    dest = os.path.join(workdir, name)
+                    size = download_media(source, dest, downloader=downloader, runner=runner)
+                    downloaded.append((name, dest, source, size))
                 log(f"내려받음 {name} · {quality_label(source) or '화질 ?'} · {fmt_size(size)} ({source['kind']})")
             except SaveVideoError as e:
                 failures.append(f"{name}: {e}")
@@ -467,6 +1012,7 @@ def run(
             return {
                 "ok": not failures,
                 "dry_run": True,
+                "platform": platform,
                 "folder": folder_name,
                 "downloaded": [
                     {"name": name, "size": size, "quality": quality_label(source), "kind": source["kind"]}
@@ -508,8 +1054,10 @@ def run(
     if results or failures:
         payload = build_dm_payload(
             {
-                "screen_name": screen_name,
-                "tweet_url": tweet_url,
+                "platform": platform,
+                "author": author,
+                "title": title,
+                "source_url": source_url,
                 "results": results,
                 "drive_email": account["email"] if results else "",
                 "folder_name": folder_name,
@@ -521,6 +1069,7 @@ def run(
         log(f"디스코드 DM {'보냄' if sent else '실패'}")
     return {
         "ok": not failures,
+        "platform": platform,
         "uploaded": len(results),
         "failures": failures,
         "dm_sent": sent,
@@ -528,6 +1077,13 @@ def run(
         "folder_link": folder_link,
         "results": results,
     }
+
+
+def _error_payload_from_env(reason):
+    raw_url = env("URL")
+    platform = normalize_platform_code(env("PLATFORM")) or detect_platform(raw_url) or DEFAULT_PLATFORM
+    target = parse_platform_url(platform, raw_url)
+    return build_error_payload(target["url"] if target else raw_url, reason, platform=platform)
 
 
 def main():
@@ -540,16 +1096,14 @@ def main():
         token = env("DISCORD_BOT_TOKEN")
         user_id = env("DISCORD_USER_ID")
         if token and user_id:
-            target = parse_x_status_url(env("URL"))
-            cut.send_dm(token, user_id, build_error_payload(target["url"] if target else "", str(e)))
+            cut.send_dm(token, user_id, _error_payload_from_env(str(e)))
         return 1
     except Exception as e:  # noqa: BLE001
         log(f"예상 밖 오류: {type(e).__name__}: {e}")
         token = env("DISCORD_BOT_TOKEN")
         user_id = env("DISCORD_USER_ID")
         if token and user_id:
-            target = parse_x_status_url(env("URL"))
-            cut.send_dm(token, user_id, build_error_payload(target["url"] if target else "", f"예상 밖 오류: {e}"))
+            cut.send_dm(token, user_id, _error_payload_from_env(f"예상 밖 오류: {e}"))
         return 1
 
 

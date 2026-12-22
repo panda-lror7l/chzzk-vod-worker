@@ -471,3 +471,488 @@ class RunFlowTests(unittest.TestCase):
 
         save_video.fetch_tweet({"username": "", "id": "1234567890"}, http=fake_http)
         self.assertEqual(calls[-1], "https://api.fxtwitter.com/status/1234567890")
+
+
+# ---------------------------------------------------------------- 플랫폼 확장 (치지직·유튜브·인스타그램)
+
+SAMPLE_CLIP_UID = "LeqAmSuEQy"
+SAMPLE_VIDEO_ID = "9EED5EEEFE2C8C7DC9E1F48A7A9A5CCDE677"
+SAMPLE_IN_KEY = "V124ace12b60b2aa91aba68dbdc86cd6d123938577f555662b807e8000895b5f0a92e68dbdc86cd6d1239"
+
+
+def sample_clip_content(**extra):
+    content = {
+        "contentType": "CLIP",
+        "contentId": SAMPLE_CLIP_UID,
+        "videoId": SAMPLE_VIDEO_ID,
+        "vodStatus": "ABR_HLS",
+        "contentTitle": "독카이저 만세!",
+        "adult": False,
+        "inKey": SAMPLE_IN_KEY,
+        "userAdultStatus": "NOT_LOGIN_USER",
+        "ownerChannel": {"channelId": "b68af124ae2f1743a1dcbf5e2ab41e0b", "channelName": "독케익"},
+    }
+    content.update(extra)
+    return content
+
+
+def sample_playback(heights=(720,), with_mp4=True, with_hls=True):
+    reps_mp4 = []
+    reps_hls = []
+    for h in heights:
+        w = int(h * 16 / 9)
+        if with_mp4:
+            reps_mp4.append(
+                {
+                    "id": f"PD_{h}P",
+                    "width": w,
+                    "height": h,
+                    "mimeType": "video/mp4",
+                    "codecs": "avc1.4d401f,mp4a.40.2",
+                    "baseURL": [{"value": f"https://a02-g-smp-vod.akamaized.net/glive-clip/c/read/v2/VOD_ALPHA/glive-clip/{SAMPLE_VIDEO_ID}/pd/{h}p.mp4"}],
+                    "otherAttributes": {},
+                }
+            )
+        if with_hls:
+            reps_hls.append(
+                {
+                    "id": f"hls-{h}",
+                    "width": w,
+                    "height": h,
+                    "mimeType": None,
+                    "codecs": "avc1.4d401f,mp4a.40.2",
+                    "baseURL": [{"value": "https://a02-g-smp-vod.akamaized.net/glive-clip/ignored"}],
+                    "otherAttributes": {"m3u": f"https://a02-g-smp-vod.akamaized.net/glive-clip/{h}p.m3u8?hdnts=abc"},
+                }
+            )
+    sets = []
+    if reps_mp4:
+        sets.append({"mimeType": "video/mp4", "representation": reps_mp4})
+    if reps_hls:
+        sets.append({"mimeType": "video/mp2t", "representation": reps_hls})
+    return {"period": [{"adaptationSet": sets}], "mediaPresentationDuration": "PT28.010S"}
+
+
+class PlatformUrlTests(unittest.TestCase):
+    def test_parse_chzzk_clip_url(self):
+        cases = [
+            ("https://chzzk.naver.com/clips/LeqAmSuEQy", "LeqAmSuEQy"),
+            ("https://chzzk.naver.com/clips/vDHdB5Jfl1?foo=1&bar=2", "vDHdB5Jfl1"),
+            ("https://www.chzzk.naver.com/clips/1niF8oNcXt/", "1niF8oNcXt"),
+            ("chzzk.naver.com/clips/AbCd_1234-xyz", "AbCd_1234-xyz"),
+        ]
+        for raw, uid in cases:
+            self.assertEqual(
+                save_video.parse_chzzk_clip_url(raw),
+                {"clip_uid": uid, "url": f"https://chzzk.naver.com/clips/{uid}"},
+                raw,
+            )
+        for raw in ["", "https://chzzk.naver.com/video/16614495", "https://chzzk.naver.com/clips/", "https://chzzk.naver.com/clips/ab", "https://example.com/clips/LeqAmSuEQy"]:
+            self.assertIsNone(save_video.parse_chzzk_clip_url(raw), raw)
+
+    def test_parse_youtube_url(self):
+        vid = "dQw4w9WgXcQ"
+        cases = [
+            (f"https://www.youtube.com/watch?v={vid}", "watch", f"https://www.youtube.com/watch?v={vid}"),
+            (f"https://youtube.com/watch?v={vid}&t=10s&list=PL123", "watch", f"https://www.youtube.com/watch?v={vid}"),
+            (f"https://m.youtube.com/watch?v={vid}&feature=share", "watch", f"https://www.youtube.com/watch?v={vid}"),
+            (f"https://youtu.be/{vid}?si=abcd", "watch", f"https://www.youtube.com/watch?v={vid}"),
+            (f"https://www.youtube.com/shorts/{vid}?feature=share", "shorts", f"https://www.youtube.com/shorts/{vid}"),
+            (f"https://m.youtube.com/shorts/{vid}", "shorts", f"https://www.youtube.com/shorts/{vid}"),
+            (f"youtube.com/watch?v={vid}", "watch", f"https://www.youtube.com/watch?v={vid}"),
+        ]
+        for raw, kind, url in cases:
+            self.assertEqual(save_video.parse_youtube_url(raw), {"id": vid, "kind": kind, "url": url}, raw)
+        for raw in ["", "https://www.youtube.com/", "https://www.youtube.com/@channel", "https://www.youtube.com/watch?v=short", "https://youtu.be/", "https://example.com/watch?v=dQw4w9WgXcQ"]:
+            self.assertIsNone(save_video.parse_youtube_url(raw), raw)
+
+    def test_parse_instagram_url(self):
+        code = "DUa5b_BDmmD"
+        for raw in [
+            f"https://www.instagram.com/reel/{code}/",
+            f"https://www.instagram.com/reel/{code}?igsh=abc",
+            f"https://instagram.com/reels/{code}/",
+            f"https://m.instagram.com/reel/{code}/",
+        ]:
+            self.assertEqual(
+                save_video.parse_instagram_url(raw),
+                {"shortcode": code, "kind": "reel", "url": f"https://www.instagram.com/reel/{code}/"},
+                raw,
+            )
+        self.assertEqual(
+            save_video.parse_instagram_url("https://www.instagram.com/p/DaI91choaNb/?img_index=1"),
+            {"shortcode": "DaI91choaNb", "kind": "p", "url": "https://www.instagram.com/p/DaI91choaNb/"},
+        )
+        for raw in ["", "https://www.instagram.com/", "https://www.instagram.com/nasa/", "https://www.instagram.com/stories/nasa/123/", "https://www.instagram.com/reel/abc/", "https://example.com/reel/DUa5b_BDmmD/"]:
+            self.assertIsNone(save_video.parse_instagram_url(raw), raw)
+
+    def test_detect_and_resolve_platform(self):
+        self.assertEqual(save_video.detect_platform("https://chzzk.naver.com/clips/LeqAmSuEQy"), "chzzk")
+        self.assertEqual(save_video.detect_platform("https://youtu.be/dQw4w9WgXcQ"), "youtube")
+        self.assertEqual(save_video.detect_platform("https://www.instagram.com/reel/DUa5b_BDmmD/"), "instagram")
+        self.assertEqual(save_video.detect_platform("https://x.com/a/status/1234567890"), "x")
+        self.assertEqual(save_video.detect_platform("https://example.com/a"), "")
+        self.assertEqual(save_video.resolve_platform("", "https://chzzk.naver.com/clips/LeqAmSuEQy"), "chzzk")
+        self.assertEqual(save_video.resolve_platform("", "unknown"), "x")
+        self.assertEqual(save_video.resolve_platform(" YouTube ", "https://youtu.be/dQw4w9WgXcQ"), "youtube")
+        with self.assertRaises(save_video.SaveVideoError):
+            save_video.resolve_platform("tiktok", "https://example.com/a")
+
+    def test_platform_folder_defaults(self):
+        self.assertEqual(save_video.normalize_folder_name(""), "X")
+        self.assertEqual(save_video.normalize_folder_name("", default=save_video.PLATFORMS["chzzk"]["folder"]), "치지직 클립")
+        self.assertEqual(save_video.normalize_folder_name("", default=save_video.PLATFORMS["youtube"]["folder"]), "YouTube")
+        self.assertEqual(save_video.normalize_folder_name("", default=save_video.PLATFORMS["instagram"]["folder"]), "Instagram")
+        self.assertEqual(save_video.normalize_folder_name("  리제  "), "리제")
+
+
+class ChzzkTests(unittest.TestCase):
+    def test_pick_chzzk_source_prefers_highest_mp4_then_hls(self):
+        source = save_video.pick_chzzk_source(sample_playback(heights=(720, 1080)))
+        self.assertEqual(source["kind"], "mp4")
+        self.assertEqual(source["height"], 1080)
+        self.assertIn("1080p.mp4", source["url"])
+
+        hls_only = save_video.pick_chzzk_source(sample_playback(heights=(720,), with_mp4=False))
+        self.assertEqual(hls_only["kind"], "hls")
+        self.assertEqual(hls_only["height"], 720)
+        self.assertIn(".m3u8", hls_only["url"])
+
+        self.assertIsNone(save_video.pick_chzzk_source({"period": []}))
+
+    def test_fetch_chzzk_clip_reads_public_api_and_errors(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append((url, dict(headers or {})))
+            return 200, json.dumps({"code": 200, "message": None, "content": sample_clip_content()}).encode(), {}
+
+        clip = save_video.fetch_chzzk_clip({"clip_uid": SAMPLE_CLIP_UID}, http=fake_http)
+        self.assertEqual(clip["contentTitle"], "독카이저 만세!")
+        self.assertEqual(calls[0][0], f"https://api.chzzk.naver.com/service/v1/play-info/clip/{SAMPLE_CLIP_UID}")
+        self.assertIn("chzzk.naver.com/clips/", calls[0][1]["Referer"])
+
+        with self.assertRaises(save_video.SaveVideoError) as ctx:
+            save_video.fetch_chzzk_clip({"clip_uid": SAMPLE_CLIP_UID}, http=lambda *a, **k: (404, b"{}", {}))
+        self.assertIn("찾지 못했어요", str(ctx.exception))
+
+        adult = sample_clip_content(adult=True, userAdultStatus="NOT_LOGIN_USER")
+        with self.assertRaises(save_video.SaveVideoError) as ctx:
+            save_video.fetch_chzzk_clip(
+                {"clip_uid": SAMPLE_CLIP_UID},
+                http=lambda *a, **k: (200, json.dumps({"code": 200, "content": adult}).encode(), {}),
+            )
+        self.assertIn("성인", str(ctx.exception))
+
+    def test_fetch_chzzk_playback_builds_naver_url(self):
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append(url)
+            return 200, json.dumps(sample_playback()).encode(), {}
+
+        playback = save_video.fetch_chzzk_playback(sample_clip_content(), http=fake_http)
+        self.assertEqual(calls[0], f"https://apis.naver.com/neonplayer/vodplay/v2/playback/{SAMPLE_VIDEO_ID}?key={SAMPLE_IN_KEY}")
+        self.assertTrue(playback["period"])
+        with self.assertRaises(save_video.SaveVideoError):
+            save_video.fetch_chzzk_playback({"videoId": "", "inKey": ""}, http=fake_http)
+
+    def test_build_chzzk_filename(self):
+        self.assertEqual(save_video.build_chzzk_filename(sample_clip_content()), "치지직 독케익 독카이저 만세!.mp4")
+        self.assertEqual(save_video.build_chzzk_filename(sample_clip_content(), custom_name="내 클립"), "내 클립.mp4")
+        self.assertEqual(save_video.build_chzzk_filename(sample_clip_content(), custom_name="내 클립.mp4"), "내 클립.mp4")
+        no_channel = sample_clip_content(ownerChannel={}, contentTitle="")
+        self.assertEqual(save_video.build_chzzk_filename(no_channel), f"치지직 {SAMPLE_CLIP_UID}.mp4")
+
+
+class YtdlpTests(unittest.TestCase):
+    def _proc(self, code=0, stdout="", stderr=""):
+        return subprocess.CompletedProcess(["yt-dlp"], code, stdout.encode() if isinstance(stdout, str) else stdout, stderr.encode() if isinstance(stderr, str) else stderr)
+
+    def test_ytdlp_error_message_classifies_youtube_bot_check_and_instagram(self):
+        bot = self._proc(1, stderr="ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you’re not a bot. This helps protect our community.")
+        msg = save_video.ytdlp_error_message(bot, "youtube")
+        self.assertIn("봇 확인", msg)
+        self.assertIn("유튜브", msg)
+
+        gone = self._proc(1, stderr="ERROR: [youtube] abc: Video unavailable")
+        self.assertIn("비공개·삭제·연령 제한", save_video.ytdlp_error_message(gone, "youtube"))
+
+        ig = self._proc(1, stderr="ERROR: [Instagram] C1a2b3c4d5e: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in.")
+        msg = save_video.ytdlp_error_message(ig, "instagram")
+        self.assertIn("인스타그램", msg)
+        self.assertIn("로그인", msg)
+
+    def test_probe_ytdlp_parses_json_and_raises_friendly_error(self):
+        meta = {"id": "DUa5b_BDmmD", "title": "Video by nasaearth", "description": "See that ice?", "uploader": "NASA Earth", "webpage_url": "https://www.instagram.com/reel/DUa5b_BDmmD/"}
+        calls = []
+
+        def runner(cmd, capture_output=False, timeout=None):
+            calls.append(cmd)
+            return self._proc(0, stdout=json.dumps(meta))
+
+        got = save_video.probe_ytdlp("https://www.instagram.com/reel/DUa5b_BDmmD/", platform="instagram", runner=runner)
+        self.assertEqual(got["uploader"], "NASA Earth")
+        self.assertEqual(calls[0][1:5], ["-m", "yt_dlp", "-J", "--no-playlist"])
+
+        with self.assertRaises(save_video.SaveVideoError) as ctx:
+            save_video.probe_ytdlp(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                platform="youtube",
+                runner=lambda cmd, capture_output=False, timeout=None: self._proc(1, stderr="ERROR: [youtube] x: Sign in to confirm you’re not a bot."),
+            )
+        self.assertIn("봇 확인", str(ctx.exception))
+
+    def test_download_ytdlp_command_and_result(self):
+        calls = []
+
+        def runner(cmd, capture_output=False, timeout=None):
+            calls.append(cmd)
+            template = cmd[cmd.index("-o") + 1]
+            path = template.replace("%(ext)s", "mp4")
+            Path(path).write_bytes(b"x" * 2048)
+            return self._proc(0, stdout=path + "\n")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(save_video, "ffprobe_video_size", return_value=(720, 1280)):
+            size, path, height = save_video.download_ytdlp("https://www.instagram.com/reel/DUa5b_BDmmD/", d, "인스타그램 NASA Earth See that ice", platform="instagram", runner=runner)
+            self.assertEqual(size, 2048)
+            self.assertTrue(path.endswith(".mp4"))
+            self.assertEqual(height, 720)
+        cmd = calls[0]
+        self.assertEqual(cmd[1:3], ["-m", "yt_dlp"])
+        self.assertIn("--merge-output-format", cmd)
+        self.assertIn("mp4", cmd)
+        self.assertEqual(cmd[cmd.index("-S") + 1], "res:1080,ext:mp4:m4a")
+        self.assertIn("after_move:filepath", cmd)
+        self.assertIn("--remux-video", cmd)
+
+    def test_download_ytdlp_failure_uses_friendly_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(save_video.SaveVideoError) as ctx:
+                save_video.download_ytdlp(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    d,
+                    "x",
+                    platform="youtube",
+                    runner=lambda cmd, capture_output=False, timeout=None: self._proc(1, stderr="ERROR: [youtube] x: Sign in to confirm you’re not a bot."),
+                )
+            self.assertIn("봇 확인", str(ctx.exception))
+
+    def test_ytdlp_author_title_and_filename(self):
+        yt_meta = {"id": "dQw4w9WgXcQ", "title": "타이틀 예시", "uploader": "채널 이름"}
+        author, title = save_video.ytdlp_author_title(yt_meta, "youtube")
+        self.assertEqual((author, title), ("채널 이름", "타이틀 예시"))
+        self.assertEqual(
+            save_video.build_ytdlp_filename(yt_meta, "youtube", {"id": "dQw4w9WgXcQ"}, author=author, title=title),
+            "채널 이름 타이틀 예시.mp4",
+        )
+        ig_meta = {"id": "DUa5b_BDmmD", "title": "Video by nasaearth", "description": "See that ice? That’s sea ice. 🌊", "uploader": "NASA Earth"}
+        author, title = save_video.ytdlp_author_title(ig_meta, "instagram")
+        self.assertEqual(author, "NASA Earth")
+        self.assertTrue(title.startswith("See that ice?"))
+        name = save_video.build_ytdlp_filename(ig_meta, "instagram", {"shortcode": "DUa5b_BDmmD"}, author=author, title=title)
+        self.assertTrue(name.startswith("인스타그램 NASA Earth See that ice That’s sea ice"))
+        self.assertTrue(name.endswith(".mp4"))
+        self.assertEqual(
+            save_video.build_ytdlp_filename(ig_meta, "instagram", {"shortcode": "DUa5b_BDmmD"}, custom_name="내 릴스", author=author, title=title),
+            "내 릴스.mp4",
+        )
+
+
+class PlatformRunFlowTests(unittest.TestCase):
+    def _env(self, **extra):
+        base = {
+            "URL": "",
+            "PLATFORM": "",
+            "FILE_NAME": "",
+            "FOLDER": "",
+            "DISCORD_USER_ID": "940763046463291472",
+            "DISCORD_BOT_TOKEN": "bot-token",
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_REFRESH_TOKEN": "r1",
+            "GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP": "r2",
+        }
+        base.update(extra)
+        return base
+
+    def _http(self, calls, folder_id="fold1"):
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append({"url": url, "method": method, "headers": dict(headers or {}), "data": data})
+            if "play-info/clip/" in url:
+                return 200, json.dumps({"code": 200, "content": sample_clip_content()}).encode(), {}
+            if "neonplayer/vodplay" in url:
+                return 200, json.dumps(sample_playback()).encode(), {}
+            if "about?" in url:
+                return 200, json.dumps({"storageQuota": {"limit": str(15 * 1024**3), "usage": "0"}, "user": {"emailAddress": "yongjiarc@gmail.com"}}).encode(), {}
+            if method == "GET" and "/files?q=" in url:
+                return 200, json.dumps({"files": [{"id": folder_id, "name": "folder"}]}).encode(), {}
+            if "uploadType=resumable" in url:
+                return 200, b"", {"Location": "https://upload.example/s1"}
+            if url == "https://upload.example/s1":
+                name = json.loads(calls[-2]["data"].decode())["name"] if calls and calls[-2].get("data") else "x.mp4"
+                return 200, json.dumps({"id": "f1", "name": name, "webViewLink": "https://drive.google.com/file/d/f1/view", "size": "4096"}).encode(), {}
+            return 500, b"", {}
+
+        return fake_http
+
+    def _drive_kwargs(self, calls, folder_id="fold1"):
+        return dict(
+            http=self._http(calls, folder_id=folder_id),
+            token_getter=lambda cid, sec, refresh, http=None: "tok-primary",
+            quota_getter=lambda token, http=None: {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+        )
+
+    def test_run_chzzk_uploads_to_default_clip_folder_and_dm_has_platform(self):
+        calls, dm_calls = [], []
+        env_obj = self._env(PLATFORM="chzzk", URL="https://chzzk.naver.com/clips/LeqAmSuEQy?foo=1")
+        out = save_video.run(
+            env_obj,
+            downloader=lambda url, dest: Path(dest).write_bytes(b"v" * 4096) or 4096,
+            dm_sender=lambda token, uid, payload: dm_calls.append(payload) or True,
+            **self._drive_kwargs(calls, "foldZ"),
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["platform"], "chzzk")
+        self.assertEqual(out["uploaded"], 1)
+        self.assertEqual(out["folder_link"], "https://drive.google.com/drive/folders/foldZ")
+        self.assertEqual(len(dm_calls), 1)
+        embed = dm_calls[0]["embeds"][0]
+        desc = embed["description"]
+        self.assertIn("치지직 클립", embed["title"])
+        self.assertIn("**플랫폼** · 치지직 클립", desc)
+        self.assertIn("https://chzzk.naver.com/clips/LeqAmSuEQy", desc)
+        self.assertIn("[독케익 · 독카이저 만세!](https://chzzk.naver.com/clips/LeqAmSuEQy)", desc)
+        self.assertIn("[치지직 클립 폴더](https://drive.google.com/drive/folders/foldZ)", desc)
+        self.assertIn("720p · 4KB", desc)
+        folder_queries = [urllib.parse.unquote(c["url"]) for c in calls if c["method"] == "GET" and "/files?q=" in c["url"]]
+        self.assertIn("name = '치지직 클립'", folder_queries[0])
+        self.assertIn("'root' in parents", folder_queries[0])
+        upload_meta = [json.loads(c["data"].decode()) for c in calls if "uploadType=resumable" in c["url"]]
+        self.assertEqual(upload_meta[0]["parents"], ["foldZ"])
+        self.assertEqual(upload_meta[0]["name"], "치지직 독케익 독카이저 만세!.mp4")
+
+    def test_run_chzzk_dry_run_and_custom_folder(self):
+        calls = []
+        env_obj = self._env(PLATFORM="chzzk", URL="https://chzzk.naver.com/clips/LeqAmSuEQy", DRY_RUN="1", FOLDER="스텔 클립")
+        out = save_video.run(
+            env_obj,
+            downloader=lambda url, dest: Path(dest).write_bytes(b"v" * 2048) or 2048,
+            dm_sender=lambda *a, **k: self.fail("DM 을 부르면 안 돼요"),
+            **self._drive_kwargs(calls),
+        )
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["dry_run"])
+        self.assertEqual(out["platform"], "chzzk")
+        self.assertEqual(out["folder"], "스텔 클립")
+        self.assertEqual(out["downloaded"][0]["quality"], "720p")
+        self.assertEqual(out["downloaded"][0]["kind"], "mp4")
+        self.assertEqual([c for c in calls if "about?" in c["url"]], [])
+
+    def test_run_chzzk_rejects_x_url_with_platform_hint(self):
+        with self.assertRaises(save_video.SaveVideoError) as ctx:
+            save_video.run(self._env(PLATFORM="chzzk", URL="https://x.com/a/status/1234567890"), http=lambda *a, **k: (500, b"", {}))
+        self.assertIn("chzzk.naver.com/clips", str(ctx.exception))
+
+    def test_run_legacy_no_platform_auto_detects_x(self):
+        calls = []
+        with mock.patch.object(save_video, "fetch_tweet", return_value=sample_tweet()):
+            out = save_video.run(
+                self._env(URL="https://x.com/b_seolgi_daze/status/2135026104419401751", DRY_RUN="1"),
+                http=lambda *a, **k: (500, b"", {}),
+                downloader=lambda url, dest: Path(dest).write_bytes(b"v" * 1024) or 1024,
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["platform"], "x")
+        self.assertEqual(out["folder"], "X")
+
+    def test_run_youtube_uses_ytdlp_and_youtube_folder(self):
+        calls, dm_calls = [], []
+        meta = {"id": "dQw4w9WgXcQ", "title": "타이틀 예시", "uploader": "채널 이름", "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}
+        seen = {}
+
+        def fake_probe(url, platform="", runner=None, timeout=300):
+            seen["probe"] = (url, platform)
+            return meta
+
+        def fake_download(url, dest_dir, base_name, platform="", runner=None, timeout=3600):
+            seen["download"] = (url, base_name, platform)
+            path = os.path.join(dest_dir, base_name + ".mp4")
+            Path(path).write_bytes(b"v" * 4096)
+            return 4096, path, 1080
+
+        env_obj = self._env(PLATFORM="youtube", URL="https://youtu.be/dQw4w9WgXcQ?si=abc")
+        with mock.patch.object(save_video, "probe_ytdlp", side_effect=fake_probe), mock.patch.object(save_video, "download_ytdlp", side_effect=fake_download):
+            out = save_video.run(
+                env_obj,
+                dm_sender=lambda token, uid, payload: dm_calls.append(payload) or True,
+                **self._drive_kwargs(calls, "foldYT"),
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["platform"], "youtube")
+        self.assertEqual(seen["probe"], ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "youtube"))
+        self.assertEqual(seen["download"], ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "채널 이름 타이틀 예시", "youtube"))
+        desc = dm_calls[0]["embeds"][0]["description"]
+        self.assertIn("**플랫폼** · 유튜브", desc)
+        self.assertIn("**원본** · [채널 이름 · 타이틀 예시](https://www.youtube.com/watch?v=dQw4w9WgXcQ)", desc)
+        self.assertIn("[채널 이름 타이틀 예시.mp4]", desc)
+        self.assertIn("1080p · 4KB", desc)
+        folder_queries = [urllib.parse.unquote(c["url"]) for c in calls if c["method"] == "GET" and "/files?q=" in c["url"]]
+        self.assertIn("name = 'YouTube'", folder_queries[0])
+
+    def test_run_instagram_uses_ytdlp_and_instagram_folder(self):
+        calls, dm_calls = [], []
+        meta = {
+            "id": "DUa5b_BDmmD",
+            "title": "Video by nasaearth",
+            "description": "See that ice? That’s sea ice.",
+            "uploader": "NASA Earth",
+            "webpage_url": "https://www.instagram.com/reel/DUa5b_BDmmD/",
+        }
+        seen = {}
+
+        def fake_download(url, dest_dir, base_name, platform="", runner=None, timeout=3600):
+            seen["download"] = (url, base_name, platform)
+            path = os.path.join(dest_dir, base_name + ".mp4")
+            Path(path).write_bytes(b"v" * 2048)
+            return 2048, path, 720
+
+        env_obj = self._env(PLATFORM="instagram", URL="https://www.instagram.com/reels/DUa5b_BDmmD?igsh=abc")
+        with mock.patch.object(save_video, "probe_ytdlp", return_value=meta), mock.patch.object(save_video, "download_ytdlp", side_effect=fake_download):
+            out = save_video.run(
+                env_obj,
+                dm_sender=lambda token, uid, payload: dm_calls.append(payload) or True,
+                **self._drive_kwargs(calls, "foldIG"),
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["platform"], "instagram")
+        self.assertEqual(seen["download"][0], "https://www.instagram.com/reel/DUa5b_BDmmD/")
+        self.assertEqual(seen["download"][2], "instagram")
+        self.assertTrue(seen["download"][1].startswith("인스타그램 NASA Earth See that ice That’s sea ice"))
+        desc = dm_calls[0]["embeds"][0]["description"]
+        self.assertIn("**플랫폼** · 인스타그램", desc)
+        self.assertIn("720p · 2KB", desc)
+        folder_queries = [urllib.parse.unquote(c["url"]) for c in calls if c["method"] == "GET" and "/files?q=" in c["url"]]
+        self.assertIn("name = 'Instagram'", folder_queries[0])
+
+    def test_dm_and_error_payload_include_platform_name(self):
+        payload = save_video.build_dm_payload(
+            {
+                "platform": "chzzk",
+                "author": "독케익",
+                "title": "독카이저 만세!",
+                "source_url": "https://chzzk.naver.com/clips/LeqAmSuEQy",
+                "results": [{"name": "a.mp4", "link": "https://drive.google.com/file/d/1/view", "size": 4096, "quality": "720p"}],
+                "drive_email": "yongjiarc@gmail.com",
+                "folder_name": "치지직 클립",
+                "folder_link": "https://drive.google.com/drive/folders/foldZ",
+                "failed": [],
+            }
+        )
+        embed = payload["embeds"][0]
+        self.assertIn("치지직 클립", embed["title"])
+        self.assertIn("**플랫폼** · 치지직 클립", embed["description"])
+        err = save_video.build_error_payload("https://www.youtube.com/shorts/dQw4w9WgXcQ", "유튜브가 봇 확인을 요구해요", platform="youtube")
+        self.assertIn("실패", err["embeds"][0]["title"])
+        self.assertIn("유튜브", err["embeds"][0]["title"])
+        self.assertIn("봇 확인", err["embeds"][0]["description"])

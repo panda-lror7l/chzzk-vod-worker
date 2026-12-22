@@ -7,7 +7,7 @@
 - **`summarize.yml`** — 다시보기 한 편의 채팅·음성을 정리해 디스코드로 보냅니다. 개인 봇의 `/다시보기정리` 와 `/다시보기후기` 가 부릅니다.
   - `mode=auto`·`chat_only` 는 방송 요약을 보내고, `mode=cafe_review` 는 네이버 카페에 바로 붙여넣을 수 있는 후기 초안 `cafe_review_{videoNo}.txt` 를 파일로 첨부합니다.
 - **`cut.yml`** — 다시보기에서 **마지막 10분**과 **시점 직전 120초 클립**을 1080p(가능한 최고 화질) `.mp4` 로 잘라 구글 드라이브에 올리고 디스코드 DM으로 파일명·링크·구간을 보냅니다. 개인 봇의 `/방종녹화` 와 클립 채널 이름 입력(120초 자동 컷)이 부릅니다.
-- **`save-video.yml`** — X(트위터) 게시물의 영상·GIF를 최고 화질 `.mp4` 로 내려받아 구글 드라이브 **최상단 `X` 폴더**에 올리고 디스코드 DM으로 파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
+- **`save-video.yml`** — X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질 `.mp4` 로 내려받아 구글 드라이브 최상단의 플랫폼별 폴더(기본 `X` / `치지직 클립` / `YouTube` / `Instagram`)에 올리고 디스코드 DM으로 플랫폼·파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
 
 Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 
@@ -52,15 +52,19 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 
 | 이름 | 필수 | 설명 |
 | --- | --- | --- |
-| `url` | ✔ | X/트위터 게시물 주소 (`x.com/.../status/...`, `twitter.com`, `fxtwitter`·`vxtwitter` 등) |
-| `name` | | 저장할 파일 이름 (생략 시 `@작성자 YYYY-MM-DD 요약.mp4`) |
-| `folder` | | 드라이브 최상단 폴더 이름 (기본 `X`) |
+| `platform` | | `x`(기본) · `chzzk` · `youtube` · `instagram`. 비어 있으면 `url` 로 자동 판별 |
+| `url` | ✔ | 영상 주소 (플랫폼별 규칙은 아래) |
+| `name` | | 저장할 파일 이름 (생략 시 플랫폼별 자동 이름) |
+| `folder` | | 드라이브 최상단 폴더 이름 (비우면 플랫폼별 기본 폴더 — `X` · `치지직 클립` · `YouTube` · `Instagram`) |
 | `discord_user_id` | | 결과 DM을 받을 사용자 ID (기본 `940763046463291472`) |
 | `dry_run` | | `true` 면 다운로드·검증만 하고 업로드·DM 을 건너뜀 |
 
-- `api.fxtwitter.com/<user>/status/<id>` 로 게시물을 읽습니다. 영상·GIF 가 여러 개면 번호를 붙여 전부 저장합니다.
-- 화질은 `formats` 중 가장 높은 비트레이트의 `mp4` 를 고르고, mp4 가 없으면 `m3u8` 을 `ffmpeg` 로 mp4 로 합칩니다.
-- 최상단(`root`)의 `folder` 폴더(기본 `X`)를 찾거나 만들어 그 안에 올립니다. 계정 선택·용량 부족 시 예비 드라이브 폴백은 `cut.yml` 과 같습니다.
+- **`x`** — `x.com/.../status/...`, `twitter.com`, `fxtwitter`·`vxtwitter` 등. `api.fxtwitter.com/<user>/status/<id>` 가 `formats` 중 가장 높은 비트레이트의 `mp4` 를 고르고(없으면 `m3u8` 을 `ffmpeg` 로 합침), 영상·GIF 가 여러 개면 번호를 붙여 전부 저장합니다. 자동 이름은 `@작성자 YYYY-MM-DD 요약.mp4`.
+- **`chzzk`** — `chzzk.naver.com/clips/<clipUID>`. 공개 클립 API `service/v1/play-info/clip/{clipUID}` 와 네이버 VOD 재생 정보로 최고 화질의 `video/mp4`(오디오 포함)를 먼저 고르고, 없으면 HLS 를 받습니다. 자동 이름은 `치지직 <채널> <제목>.mp4`.
+- **`youtube`** — `youtube.com/watch?v=…`, `youtu.be/…`, `youtube.com/shorts/…`, `m.youtube.com/…`. `yt-dlp` 로 1080p 에 가장 가까운 최고 화질을 골라 `mp4` 로 합칩니다(`res:1080,ext:mp4:m4a`, `--merge-output-format mp4 --remux-video mp4`). 유튜브가 봇 확인을 요구하면 그 사실을 DM 으로 알립니다. 자동 이름은 `<채널> <제목>.mp4`.
+- **`instagram`** — `instagram.com/reel/…`, `/reels/…`, `/p/…`. `yt-dlp` 로 릴스·게시물 영상을 받습니다. 인스타그램이 로그인 없이는 내려주지 않으면 그 사실을 DM 으로 알립니다. 자동 이름은 `인스타그램 <계정> <첫 줄 요약>.mp4`.
+- 최상단(`root`)의 `folder` 폴더(비우면 플랫폼별 기본 폴더)를 찾거나 만들어 그 안에 올립니다. 계정 선택·용량 부족 시 예비 드라이브 폴백은 `cut.yml` 과 같습니다.
+- 완료·실패 DM에는 플랫폼명·파일명·화질·용량·드라이브 링크·폴더 링크·원본 링크가 들어갑니다.
 
 ### 필요한 Secrets
 
