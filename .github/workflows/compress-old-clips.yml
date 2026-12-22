@@ -1,0 +1,51 @@
+name: compress-old-clips
+
+# 3일(기본 72시간) 지난 치지직 클립을 매일 04:00 KST(19:00 UTC)에 찾아 재인코딩(libx264)으로 압축한다.
+#   · 구글 드라이브 최상단 `치지직 방종녹화` 폴더와 그 하위 멤버 폴더들 안의 .mp4 클립만 대상
+#     (마지막10분·방종녹화 같은 전체녹화와 X·YouTube·Instagram 폴더는 건드리지 않음)
+#   · 이미 압축된 파일(appProperties.compressed=true 또는 파일명 끝 [압축])은 건너뜀
+#   · 15% 이상 작아지고 ffprobe 검증(영상·오디오·길이 ±2초)·업로드 MD5/크기 확인을 통과할 때만
+#     새 파일을 올리고 원본을 휴지통으로 옮긴다 (영구 삭제 없음)
+#   · 압축 결과는 디스코드 주인 DM 으로 요약, 대상이 0건이면 조용히 종료
+
+on:
+  schedule:
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "며칠 이상 지난 클립을 압축할지 (기본 3일)"
+        required: false
+        type: string
+        default: "3"
+      dry_run:
+        description: "대상 목록·예상 절감량만 출력하고 압축·교체·DM 은 건너뛰기"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compress-old-clips
+  cancel-in-progress: false
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Compress old clips
+        env:
+          DAYS: ${{ github.event.inputs.days || '3' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+        run: python3 scripts/compress_old_clips.py
