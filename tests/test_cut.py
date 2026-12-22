@@ -1005,5 +1005,197 @@ class ChatRunFlowTests(unittest.TestCase):
         self.assertIn("drive.google.com/file/d/f1/view", dm_calls[0]["embeds"][0]["description"])
 
 
+class LiveRewindHealthTests(unittest.TestCase):
+    MASTER = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\n1080p/vod_chunklist.m3u8\n"
+    MEDIA = b"#EXTM3U\n#EXTINF:2.0,\nseg0.m4v\n#EXTINF:2.0,\nseg1.m4v\n"
+
+    def test_check_hls_playlist_detects_ready_and_broken(self):
+        def ready(url, **kwargs):
+            if url.endswith("vod_playlist.m3u8"):
+                return 200, self.MASTER, {}
+            return 200, self.MEDIA, {}
+
+        self.assertEqual(cut.check_hls_playlist("https://cdn.example/vod_playlist.m3u8", http=ready), (True, ""))
+        self.assertEqual(
+            cut.check_hls_playlist("https://cdn.example/vod_playlist.m3u8", http=lambda *a, **k: (403, b"", {})),
+            (False, "재생 목록 http 403"),
+        )
+
+        def variant_forbidden(url, **kwargs):
+            if url.endswith("vod_playlist.m3u8"):
+                return 200, self.MASTER, {}
+            return 403, b"", {}
+
+        self.assertEqual(
+            cut.check_hls_playlist("https://cdn.example/vod_playlist.m3u8", http=variant_forbidden),
+            (False, "화질 목록 http 403"),
+        )
+        # 200 이지만 #EXTM3U 만 있는 빈 목록 — ffmpeg code 183(Invalid data)의 원인
+        self.assertEqual(
+            cut.check_hls_playlist("https://cdn.example/vod_playlist.m3u8", http=lambda *a, **k: (200, b"#EXTM3U\n", {})),
+            (False, "재생 목록이 비어 있어요"),
+        )
+        self.assertEqual(
+            cut.check_hls_playlist("https://cdn.example/vod_playlist.m3u8", http=lambda *a, **k: (200, b"<html>error</html>", {})),
+            (False, "재생 목록 형식이 아니에요"),
+        )
+
+    def test_rewrite_playlist_rejects_empty_playlist(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "p.m3u8")
+            with self.assertRaises(cut.CutError):
+                cut.rewrite_playlist("https://cdn.example/v.m3u8", dest, http=lambda *a, **k: (200, b"#EXTM3U\n", {}))
+            with self.assertRaisesRegex(cut.CutError, "http 403"):
+                cut.rewrite_playlist("https://cdn.example/v.m3u8", dest, http=lambda *a, **k: (403, b"", {}))
+            self.assertFalse(os.path.exists(dest))
+
+
+class LiveRewindWaitTests(unittest.TestCase):
+    MASTER = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\n1080p/vod_chunklist.m3u8\n"
+    MEDIA = b"#EXTM3U\n#EXTINF:2.0,\nseg0.m4v\n#EXTINF:2.0,\nseg1.m4v\n"
+
+    def _meta(self, in_key=None):
+        return {
+            "videoNo": 16793021,
+            "videoTitle": "뱀서 스텔라이브 버전 팬게임",
+            "duration": 15008,
+            "videoId": "vid",
+            "inKey": in_key,
+            "liveRewindPlaybackJson": json.dumps(
+                {
+                    "media": [
+                        {
+                            "protocol": "HLS",
+                            "path": "https://cdn.example/live_rewind/vod_playlist.m3u8?hdnts=tok",
+                            "encodingTrack": [
+                                {"encodingTrackId": "720p", "videoHeight": 720},
+                                {"encodingTrackId": "1080p", "videoHeight": 1080},
+                            ],
+                        }
+                    ]
+                }
+            ),
+        }
+
+    def _env(self, **extra):
+        env = {
+            "VIDEO_NO": "16793021",
+            "MEMBER_ID": "mashiro",
+            "MEMBER_NAME": "네네코 마시로",
+            "VIDEO_TITLE": "뱀서 스텔라이브 버전 팬게임",
+            "BROADCAST_DATE": "2026-12-22",
+            "JOBS_JSON": json.dumps(
+                [
+                    {"kind": "clip", "start": 58, "duration": 120, "pointTime": "00:02:58"},
+                    {"kind": "clip", "start": 102, "duration": 120, "pointTime": "00:03:42"},
+                ]
+            ),
+            "DISCORD_USER_ID": "940763046463291472",
+            "DISCORD_BOT_TOKEN": "bot-token",
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_REFRESH_TOKEN": "r1",
+            "GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP": "r2",
+        }
+        env.update(extra)
+        return env
+
+    def _runner(self, cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"v" * 4096)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def _http(self, hls):
+        """hls(호출 횟수) -> True 면 라이브 되감기 HLS 200, False 면 403."""
+        calls = {"hls": 0}
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if "live_rewind" in url:
+                calls["hls"] += 1
+                if not hls(calls["hls"]):
+                    return 403, b"", {}
+                if url.endswith("vod_playlist.m3u8?hdnts=tok"):
+                    return 200, self.MASTER, {}
+                return 200, self.MEDIA, {}
+            if "/neonplayer/vodplay/v2/playback/" in url:
+                return 200, json.dumps(playback_json()).encode(), {}
+            if "/chats?playerMessageTime=" in url:
+                return 200, json.dumps({"code": 200, "content": {"videoChats": []}}).encode(), {}
+            if "about?" in url:
+                return 200, json.dumps({"storageQuota": {"limit": str(15 * 1024**3), "usage": "0"}, "user": {"emailAddress": "yongjiarc@gmail.com"}}).encode(), {}
+            if "uploadType=resumable" in url:
+                return 200, b"", {"Location": "https://upload.example/l1"}
+            if url == "https://upload.example/l1":
+                return 200, json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode(), {}
+            if method == "GET" and "/files?q=" in url:
+                return 200, json.dumps({"files": [{"id": "foldA"}]}).encode(), {}
+            return 500, b"", {}
+
+        return fake_http
+
+    def _run(self, env, meta_side_effect, hls, runner=None):
+        dm_calls = []
+
+        def fake_playback(m):
+            if m.get("inKey"):
+                return playback_json()
+            return cut.live_rewind_playback(m)
+
+        with mock.patch.object(cut, "fetch_video_meta", side_effect=meta_side_effect), \
+                mock.patch.object(cut, "fetch_playback", side_effect=fake_playback), \
+                mock.patch.object(cut.time, "sleep") as sleep_mock:
+            out = cut.run(
+                env,
+                runner=runner or self._runner,
+                http=self._http(hls),
+                token_getter=lambda *a, **k: "tok-primary",
+                quota_getter=lambda *a, **k: {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+                dm_sender=lambda t, u, p: dm_calls.append(p) or True,
+            )
+        return out, dm_calls, sleep_mock
+
+    def test_live_rewind_recovers_after_wait(self):
+        # 첫 확인은 403, 15초 기다린 뒤 다시 확인하니 200 → 추출 진행
+        out, dm_calls, sleep_mock = self._run(self._env(), lambda no: self._meta(), lambda n: n > 1)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        sleep_mock.assert_called_once_with(cut.PLAYBACK_POLL_SECONDS)
+        self.assertEqual(dm_calls[0]["embeds"][0]["color"], 0x5865F2)
+
+    def test_live_rewind_waits_for_encoded_vod_when_in_key_appears(self):
+        # HLS 가 계속 403 이고, 기다리던 중 인코딩이 끝나 inKey 가 생기면 mp4 소스로 전환
+        metas = [self._meta(), self._meta()]
+        seen = {"meta": 0}
+
+        def meta(no):
+            seen["meta"] += 1
+            return metas[-1] if seen["meta"] == 1 else self._meta(in_key="key")
+
+        out, dm_calls, sleep_mock = self._run(self._env(), meta, lambda n: False)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        self.assertEqual(seen["meta"], 2)
+        sleep_mock.assert_called_once_with(cut.PLAYBACK_POLL_SECONDS)
+
+    def test_live_rewind_gives_up_honestly_when_still_broken(self):
+        with self.assertRaisesRegex(cut.CutError, "라이브 되감기 HLS.*http 403"):
+            self._run(self._env(LIVE_REWIND_WAIT_SECONDS="0"), lambda no: self._meta(), lambda n: False)
+
+    def test_live_rewind_retries_failed_jobs_after_transient_ffmpeg_failure(self):
+        # 1라운드에서 ffmpeg 가 code 183(빈 재생 목록)으로 실패 → HLS 재확인 후 남은 구간 재시도
+        attempts = {"n": 0}
+
+        def runner(cmd, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                return subprocess.CompletedProcess(cmd, 183)
+            Path(cmd[-1]).write_bytes(b"v" * 4096)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        out, dm_calls, _ = self._run(self._env(), lambda no: self._meta(), lambda n: True, runner=runner)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        self.assertEqual(attempts["n"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()

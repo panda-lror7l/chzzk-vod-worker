@@ -20,7 +20,8 @@ GitHub Actions `.github/workflows/cut.yml` (workflow_dispatch) 에서 돈다.
   GOOGLE_DRIVE_REFRESH_TOKEN          기본 드라이브(yongjiarc@gmail.com)
   GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP   예비 드라이브(tabilove.0907.bboong@gmail.com)
   DRY_RUN=1           추출만 하고 업로드·DM 은 하지 않음
-  PLAYBACK_WAIT_SECONDS  재생 정보가 아직 없을 때 기다리며 다시 확인할 최대 시간(초, 기본 600)
+  PLAYBACK_WAIT_SECONDS       재생 정보가 아직 없을 때 기다리며 다시 확인할 최대 시간(초, 기본 600)
+  LIVE_REWIND_WAIT_SECONDS    라이브 되감기 HLS 가 아직 안 열릴 때 다시보기 인코딩(inKey) 전환을 기다리는 최대 시간(초, 기본 1200)
 """
 
 import json
@@ -50,6 +51,9 @@ QUOTA_MARGIN = 200 * 1024 * 1024
 MAX_JOBS = 12
 PLAYBACK_POLL_SECONDS = 15
 DEFAULT_PLAYBACK_WAIT = 600
+DEFAULT_LIVE_REWIND_WAIT = 1200
+LIVE_REWIND_RETRY_ROUNDS = 2
+LIVE_REWIND_RETRY_WAIT = 300
 CHAT_PAGE_LIMIT = 200
 CHAT_TIME_BUDGET = 40.0
 CHAT_PAGE_TIMEOUT = 15
@@ -287,15 +291,49 @@ def pick_master_variant(text, url):
     return best_url
 
 
+def _hls_headers():
+    return {"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"}
+
+
+def playlist_has_media(text):
+    """재생 목록에 실제로 읽을 줄(세그먼트 또는 변형 목록 주소)이 하나 이상 있는지."""
+    return any(line.strip() and not line.strip().startswith("#") for line in str(text or "").splitlines())
+
+
+def check_hls_playlist(url, http=http_request):
+    """라이브 되감기 HLS 주소가 지금 실제로 내려오는지 미리 확인한다.
+
+    마스터 목록 200 → 가장 높은 화질의 변형 목록 200 → 세그먼트 줄 1개 이상.
+    라이브가 막 끝난 직후 CDN 이 403·빈 목록을 돌려주는 동안에는 (False, 이유) 를 돌려준다.
+    """
+    status, body, _ = http(url, headers=_hls_headers(), timeout=30)
+    if status != 200:
+        return False, f"재생 목록 http {status}"
+    text = body.decode("utf-8", "replace")
+    if "#EXTM3U" not in text:
+        return False, "재생 목록 형식이 아니에요"
+    variant = pick_master_variant(text, url)
+    if variant:
+        status, body, _ = http(variant, headers=_hls_headers(), timeout=30)
+        if status != 200:
+            return False, f"화질 목록 http {status}"
+        text = body.decode("utf-8", "replace")
+        if "#EXTM3U" not in text:
+            return False, "화질 목록 형식이 아니에요"
+    if not playlist_has_media(text):
+        return False, "재생 목록이 비어 있어요"
+    return True, ""
+
+
 def rewrite_playlist(url, dest_path, http=http_request, _depth=0):
     """HLS m3u8 의 상대 경로를 절대 주소로 바꿔 로컬 파일로 저장한다(서명 query 유지).
     마스터 목록이면 가장 높은 화질의 변형 목록을 골라 다시 쓴다."""
-    status, body, _ = http(
-        url, headers={"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/"}, timeout=30
-    )
+    status, body, _ = http(url, headers=_hls_headers(), timeout=30)
     if status != 200:
-        raise CutError("HLS 재생 목록을 불러오지 못했어요.")
+        raise CutError(f"HLS 재생 목록을 불러오지 못했어요 (http {status}).")
     text = body.decode("utf-8", "replace")
+    if "#EXTM3U" not in text:
+        raise CutError("HLS 재생 목록 형식이 아니에요.")
     if _depth < 2:
         variant = pick_master_variant(text, url)
         if variant:
@@ -323,6 +361,10 @@ def rewrite_playlist(url, dest_path, http=http_request, _depth=0):
             if query and "?" not in full:
                 full += "?" + query
             out.append(full)
+    if not playlist_has_media("\n".join(out)):
+        raise CutError("HLS 재생 목록이 비어 있어요.")
+    if any(line.startswith("#EXT-X-STREAM-INF") for line in out):
+        raise CutError("HLS 재생 목록에서 화질 목록을 찾지 못했어요.")
     with open(dest_path, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
 
@@ -337,7 +379,7 @@ def ffmpeg_command(source, start, duration, out_path, playlist_path=None):
     return common + inp + ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", "-y", out_path]
 
 
-def extract_job(meta, job, workdir, sources=None, playback=None, runner=subprocess.run):
+def extract_job(meta, job, workdir, sources=None, playback=None, runner=subprocess.run, http=http_request):
     """한 작업(구간)을 mp4 로 추출해 파일 경로를 돌려준다. 높은 화질 소스부터 시도."""
     if sources is None:
         if playback is None:
@@ -354,7 +396,7 @@ def extract_job(meta, job, workdir, sources=None, playback=None, runner=subproce
         if source["kind"] == "hls":
             playlist_path = os.path.join(workdir, f"source_{idx}.m3u8")
             try:
-                rewrite_playlist(source["url"], playlist_path)
+                rewrite_playlist(source["url"], playlist_path, http=http)
             except CutError as e:
                 last_error = e
                 continue
@@ -1074,6 +1116,60 @@ def build_error_payload(member_name, video_no, reason):
     }
 
 
+# ---------------------------------------------------------------- 라이브 되감기 준비 대기
+
+
+def ensure_live_rewind_ready(video_no, meta, playback, sources, env_obj, http=http_request, sleep=None, max_wait=None):
+    """라이브 되감기 HLS 소스를 쓰기 전에 실제로 열리는지 확인하고, 안 열리면 기다렸다 다시 확인한다.
+
+    방종 직후 CDN 이 잠깐 403·빈 목록을 돌려주거나 ffmpeg 가 빈 재생 목록을 받으면(code 183)
+    작업 전부가 순식간에 실패한다. 그동안 15초 간격으로:
+      · 메타를 다시 받아 라이브 되감기 토큰이 새로 붙은 HLS 주소를 다시 확인하고,
+      · 그 사이 다시보기 인코딩이 끝나 inKey 가 생기면 mp4 소스로 갈아탄다.
+
+    돌려주는 값: (meta, playback, sources, error). error 가 "" 이 아니면 끝까지 준비되지 않은 것.
+    """
+    if not isinstance(playback, dict) or not playback.get("liveRewind"):
+        return meta, playback, sources, ""
+    if not sources:
+        return meta, playback, sources, "다시보기 영상 스트림을 찾지 못했어요."
+    if sources[0].get("kind") != "hls":
+        return meta, playback, sources, ""
+    ok, detail = check_hls_playlist(sources[0]["url"], http=http)
+    if ok:
+        log(f"라이브 되감기 HLS 확인 OK · {sources[0]['height']}p")
+        return meta, playback, sources, ""
+    if max_wait is None:
+        max_wait = parse_int(env_obj.get("LIVE_REWIND_WAIT_SECONDS"), DEFAULT_LIVE_REWIND_WAIT)
+    sleep = sleep or time.sleep
+    wait_seconds = max(0, parse_int(max_wait, 0))
+    max_waits = wait_seconds // PLAYBACK_POLL_SECONDS
+    for attempt in range(max_waits):
+        log(
+            f"라이브 되감기 HLS 가 아직 열리지 않아요 ({detail}) — 다시보기 인코딩을 기다리며 "
+            f"{PLAYBACK_POLL_SECONDS}초 뒤에 다시 확인할게요. ({attempt + 1}/{max_waits}, 최대 {wait_seconds}초)"
+        )
+        sleep(PLAYBACK_POLL_SECONDS)
+        try:
+            meta = fetch_video_meta(video_no)
+            playback = fetch_playback(meta)
+        except CutError as e:
+            detail = str(e)
+            continue
+        sources = pick_video_sources(playback)
+        if not sources:
+            detail = "다시보기 영상 스트림을 찾지 못했어요."
+            continue
+        if not playback.get("liveRewind"):
+            log(f"다시보기 인코딩이 끝났어요 — {sources[0]['height']}p {sources[0]['kind']} 소스로 전환할게요.")
+            return meta, playback, sources, ""
+        ok, detail = check_hls_playlist(sources[0]["url"], http=http)
+        if ok:
+            log(f"라이브 되감기 HLS 가 다시 열렸어요 — {sources[0]['height']}p 소스로 추출할게요.")
+            return meta, playback, sources, ""
+    return meta, playback, sources, detail or "HLS 재생 목록 오류"
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -1117,20 +1213,48 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
     sources = pick_video_sources(playback)
     if not sources:
         raise CutError("다시보기 영상 스트림을 찾지 못했어요.")
+    meta, playback, sources, live_rewind_error = ensure_live_rewind_ready(
+        video_no, meta, playback, sources, env_obj, http=http
+    )
+    if live_rewind_error:
+        raise CutError(
+            f"라이브 되감기 HLS 와 다시보기 인코딩이 아직 준비되지 않았어요 ({live_rewind_error}) — "
+            "조금 뒤에 다시 실행해 주세요."
+        )
     log(f"최고 화질 소스 {sources[0]['height']}p ({sources[0]['kind']})")
 
     results = []
     failures = []
     chats_saved = 0
     chats_messages = 0
+    live_rewind_retries = LIVE_REWIND_RETRY_ROUNDS if playback.get("liveRewind") else 0
     with tempfile.TemporaryDirectory(prefix="chzzk-cut-") as workdir:
         extracted = []
-        for job in job_list:
-            try:
-                path, source = extract_job(meta, job, workdir, sources=sources, runner=runner)
-                extracted.append((job, path, source))
-            except CutError as e:
-                failures.append(f"{job['filename']}: {e}")
+        pending = list(job_list)
+        while True:
+            failed = []
+            for job in pending:
+                try:
+                    path, source = extract_job(meta, job, workdir, sources=sources, runner=runner, http=http)
+                    extracted.append((job, path, source))
+                except CutError as e:
+                    failed.append((job, str(e)))
+            if not failed:
+                break
+            if live_rewind_retries <= 0:
+                failures.extend(f"{job['filename']}: {reason}" for job, reason in failed)
+                break
+            live_rewind_retries -= 1
+            log(f"추출 실패 {len(failed)}개 — 라이브 되감기 HLS 상태를 다시 확인하고 남은 구간을 다시 시도할게요.")
+            meta, playback, sources, retry_error = ensure_live_rewind_ready(
+                video_no, meta, playback, sources, env_obj, http=http, max_wait=LIVE_REWIND_RETRY_WAIT
+            )
+            if retry_error:
+                failures.extend(f"{job['filename']}: {reason}" for job, reason in failed)
+                break
+            pending = [job for job, _ in failed]
+            if not pending:
+                break
         if dry_run or not extracted:
             return {"ok": not failures, "dry_run": dry_run, "extracted": len(extracted), "failures": failures}
 
