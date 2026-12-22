@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""치지직 다시보기에서 구간(마지막 10분 · 120초 클립)을 잘라 구글 드라이브에 올리고 디스코드 DM으로 알린다.
+"""치지직 다시보기에서 구간(마지막 10분 · 클립)을 잘라 구글 드라이브에 올리고 디스코드 DM으로 알린다.
+
+같은 구간의 리플레이 채팅도 내려받아 같은 멤버 폴더에 `<영상 파일명>_채팅.txt` 로 함께 저장한다.
+(채팅 API 실패·0건·업로드 실패는 경고 로그만 남기고 영상 mp4 저장을 막지 않는다.)
 
 GitHub Actions `.github/workflows/cut.yml` (workflow_dispatch) 에서 돈다.
 
@@ -47,6 +50,10 @@ QUOTA_MARGIN = 200 * 1024 * 1024
 MAX_JOBS = 12
 PLAYBACK_POLL_SECONDS = 15
 DEFAULT_PLAYBACK_WAIT = 600
+CHAT_PAGE_LIMIT = 200
+CHAT_TIME_BUDGET = 40.0
+CHAT_PAGE_TIMEOUT = 15
+CHAT_SYSTEM_TYPE = 30
 
 
 class CutError(Exception):
@@ -530,6 +537,239 @@ def job_range_text(job):
     return f"{fmt_ts(start)} ~ {fmt_ts(end)} ({point} 기준 직전 {job['duration']}초)"
 
 
+# ---------------------------------------------------------------- 다시보기 채팅
+
+
+def _chat_json_object(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(str(raw or ""))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def parse_replay_chat(raw):
+    """다시보기 채팅 한 항목 -> {sec, nick, text, pay, kind} 또는 None.
+
+    messageTypeCode 1 = 일반 채팅, 10 = 치즈 후원(payAmount > 0).
+    구독 알림(11·12), 시스템 메시지(30), 빈 내용·비공개 상태는 건너린다.
+    """
+    if not isinstance(raw, dict):
+        return None
+    t_ms = raw.get("playerMessageTime")
+    if not isinstance(t_ms, (int, float)) or t_ms < 0:
+        return None
+    status = str(raw.get("messageStatusType") or "").upper()
+    if status and status != "NORMAL":
+        return None
+    code = parse_int(raw.get("messageTypeCode"), 1)
+    extras = _chat_json_object(raw.get("extras"))
+    profile = _chat_json_object(raw.get("profile"))
+    content = " ".join(str(raw.get("content") or "").split())
+    if code == 10:
+        pay = parse_int(extras.get("payAmount"), 0)
+        if pay <= 0:
+            return None
+        if str(extras.get("donationType") or "").upper() == "MISSION" and extras.get("success") is False:
+            return None
+        nick = " ".join(str(profile.get("nickname") or extras.get("nickname") or "").split()) or "익명"
+        return {"sec": float(t_ms) / 1000.0, "nick": nick, "text": content or "후원", "pay": pay, "kind": "donation"}
+    if code != 1:
+        return None
+    if not content:
+        return None
+    nick = " ".join(str(profile.get("nickname") or "").split())
+    if not nick:
+        return None
+    return {"sec": float(t_ms) / 1000.0, "nick": nick, "text": content, "pay": 0, "kind": "chat"}
+
+
+def fetch_replay_chats(
+    video_no,
+    start_sec,
+    end_sec,
+    *,
+    http=http_request,
+    deadline_seconds=CHAT_TIME_BUDGET,
+    max_pages=CHAT_PAGE_LIMIT,
+    sleep=time.sleep,
+):
+    """[start_sec, end_sec) 구간의 치지직 다시보기 리플레이 채팅을 모은다.
+
+    GET /service/v1/videos/{video_no}/chats?playerMessageTime={ms} 를
+    nextPlayerMessageTime 으로 페이징하며, 시간 예산(기본 40초)과 페이지 상한을 넘기면 멈춘다.
+    실패해도 예외를 던지지 않고 지금까지 모은 메시지와 error 를 돌려준다.
+    """
+    start_ms = max(0, int(round(float(start_sec) * 1000)))
+    end_ms = max(start_ms + 1000, int(round(float(end_sec) * 1000)))
+    cursor = start_ms
+    deadline = time.monotonic() + max(1.0, float(deadline_seconds))
+    seen = set()
+    messages = []
+    pages = 0
+    error = ""
+    headers = {"User-Agent": USER_AGENT, "Referer": "https://chzzk.naver.com/", "Accept": "application/json"}
+    while pages < max_pages:
+        if time.monotonic() >= deadline:
+            error = "채팅 조회 시간 초과"
+            break
+        url = f"{CHZZK_API}/service/v1/videos/{video_no}/chats?playerMessageTime={cursor}"
+        try:
+            status, body, _ = http(url, headers=headers, timeout=CHAT_PAGE_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            status, body = 0, b""
+            error = f"채팅 요청 오류: {type(e).__name__}"
+        if status != 200:
+            if not error:
+                error = f"채팅 API 오류 (http {status})"
+            break
+        data = parse_json(body)
+        content = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(content, dict):
+            error = "채팅 응답 형식이 달라요."
+            break
+        pages += 1
+        batch = (content.get("previousVideoChats") or []) + (content.get("videoChats") or [])
+        if not batch:
+            break
+        for raw in batch:
+            if not isinstance(raw, dict):
+                continue
+            t_ms = raw.get("playerMessageTime")
+            if isinstance(t_ms, (int, float)) and (t_ms < start_ms or t_ms >= end_ms):
+                continue
+            msg = parse_replay_chat(raw)
+            if not msg:
+                continue
+            key = (
+                raw.get("userIdHash"),
+                raw.get("messageTime"),
+                raw.get("playerMessageTime"),
+                raw.get("messageTypeCode"),
+                raw.get("content"),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            messages.append(msg)
+        nxt = content.get("nextPlayerMessageTime")
+        if not isinstance(nxt, (int, float)) or nxt <= cursor:
+            break
+        if nxt >= end_ms:
+            break
+        cursor = int(nxt)
+        try:
+            sleep(0.02)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        error = error or "채팅 페이지 상한 초과"
+    messages.sort(key=lambda m: (m["sec"], m["text"]))
+    return {"messages": messages, "pages": pages, "error": error}
+
+
+def chat_text_filename(video_filename):
+    stem, _ = os.path.splitext(str(video_filename or "clip.mp4"))
+    return f"{stem or 'clip'}_채팅.txt"
+
+
+def build_chat_text(video_no, video_title, job, chat):
+    messages = (chat or {}).get("messages") or []
+    chats = sum(1 for m in messages if m.get("kind") != "donation")
+    donations = sum(1 for m in messages if m.get("kind") == "donation")
+    lines = [
+        "치지직 다시보기 채팅 기록",
+        f"방송: {video_title or '제목 없음'}",
+        f"영상: {vod_url(video_no)}",
+        f"구간: {job_range_text(job)}",
+        f"메시지: {len(messages)}개" + (f" (일반 {chats} · 후원 {donations})" if donations else ""),
+    ]
+    error = str((chat or {}).get("error") or "")
+    if error:
+        lines.append(f"참고: {error} — 여기까지 모은 채팅만 저장했어요.")
+    lines.append("-" * 40)
+    for msg in messages:
+        text = " ".join(str(msg.get("text") or "").split())
+        nick = " ".join(str(msg.get("nick") or "").split()) or "익명"
+        line = f"[{fmt_ts(int(msg.get('sec') or 0))}] {nick}: {text}"
+        pay = parse_int(msg.get("pay"), 0)
+        if pay > 0:
+            line += f" [후원 {pay:,}원]"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def upload_text_file(access_token, name, content, folder_id=None, http=http_request):
+    """작은 텍스트 파일을 Drive multipart 업로드로 올린다. {id,name,webViewLink,size} 반환."""
+    boundary = "chzzkchatboundary7e3a"
+    data = str(content or "").encode("utf-8")
+    metadata = {"name": name}
+    if folder_id:
+        metadata["parents"] = [folder_id]
+    body = (
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+        + json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+        + f"\r\n--{boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n".encode("utf-8")
+        + data
+        + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    )
+    status, resp_body, _ = http(
+        f"{DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,webViewLink,size",
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + access_token,
+            "Content-Type": f"multipart/related; boundary={boundary}",
+            "Accept": "application/json",
+        },
+        data=body,
+        timeout=60,
+    )
+    parsed = parse_json(resp_body) or {}
+    if status in (200, 201) and isinstance(parsed, dict) and parsed.get("id"):
+        fid = str(parsed["id"])
+        return {
+            "id": fid,
+            "name": str(parsed.get("name") or name),
+            "webViewLink": str(parsed.get("webViewLink") or f"https://drive.google.com/file/d/{fid}/view"),
+            "size": len(data),
+        }
+    raise CutError(f"채팅 파일 업로드 실패 (http {status}).")
+
+
+def save_job_chat(video_no, video_title, job, access_token, folder_id, workdir, *, http=http_request, chat_fetcher=fetch_replay_chats, uploader=upload_text_file):
+    """한 구간의 리플레이 채팅을 txt 로 만들어 같은 폴더에 올린다. 실패해도 예외를 던지지 않는다."""
+    start = int(job.get("start") or 0)
+    end = start + int(job.get("duration") or 0)
+    try:
+        chat = chat_fetcher(str(video_no), start, end, http=http)
+    except Exception as e:  # noqa: BLE001
+        log(f"경고: 채팅을 불러오지 못했어요 ({job.get('filename', '')}) — {type(e).__name__}: {e} (영상 저장은 계속)")
+        return {"saved": False, "count": 0, "error": f"{type(e).__name__}: {e}"}
+    messages = (chat or {}).get("messages") or []
+    error = str((chat or {}).get("error") or "")
+    if not messages:
+        if error:
+            log(f"경고: 채팅을 불러오지 못했어요 ({job.get('filename', '')}) — {error} (영상 저장은 계속)")
+        else:
+            log(f"채팅 0건 — {job.get('filename', '')} (txt 생략)")
+        return {"saved": False, "count": 0, "error": error}
+    text = build_chat_text(str(video_no), video_title, job, chat)
+    name = chat_text_filename(job.get("filename"))
+    try:
+        with open(os.path.join(workdir, name), "w", encoding="utf-8") as f:
+            f.write(text)
+        uploaded = uploader(access_token, name, text, folder_id=folder_id, http=http)
+    except Exception as e:  # noqa: BLE001
+        log(f"경고: 채팅 txt 업로드 실패 ({name}) — {type(e).__name__}: {e} (영상 저장은 계속)")
+        return {"saved": False, "count": len(messages), "error": f"{type(e).__name__}: {e}"}
+    log(f"채팅 저장 완료 {name} → {uploaded['webViewLink']} ({len(messages)}개)")
+    if error:
+        log(f"참고: 채팅이 일부만 모였을 수 있어요 ({name}) — {error}")
+    return {"saved": True, "count": len(messages), "name": name, "link": uploaded["webViewLink"]}
+
+
 # ---------------------------------------------------------------- 구글 드라이브
 
 
@@ -802,6 +1042,9 @@ def build_dm_payload(info):
     for item in results:
         lines.append(f"• [{item['name']}]({item['link']})")
         lines.append(f"  `{item['range']}`")
+        chat = item.get("chat") or {}
+        if chat.get("saved") and chat.get("link"):
+            lines.append(f"  💬 채팅 {chat.get('count', 0)}개 · [기록]({chat['link']})")
     if failed:
         lines.append("")
         for reason in failed:
@@ -878,6 +1121,8 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
 
     results = []
     failures = []
+    chats_saved = 0
+    chats_messages = 0
     with tempfile.TemporaryDirectory(prefix="chzzk-cut-") as workdir:
         extracted = []
         for job in job_list:
@@ -900,16 +1145,32 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
         for job, path, source in extracted:
             try:
                 uploaded = upload_file_resumable(account["token"], path, job["filename"], folder_id=folder_id, http=http)
-                results.append(
-                    {
-                        "name": uploaded["name"],
-                        "link": uploaded["webViewLink"],
-                        "range": job_range_text(job),
-                        "size": uploaded["size"],
-                        "quality": f"{source['height']}p",
-                    }
-                )
+                item = {
+                    "name": uploaded["name"],
+                    "link": uploaded["webViewLink"],
+                    "range": job_range_text(job),
+                    "size": uploaded["size"],
+                    "quality": f"{source['height']}p",
+                }
                 log(f"업로드 완료 {uploaded['name']} → {uploaded['webViewLink']}")
+                try:
+                    chat = save_job_chat(
+                        video_no,
+                        video_title,
+                        job,
+                        account["token"],
+                        folder_id,
+                        workdir,
+                        http=http,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log(f"경고: 채팅 저장 중 예상 밖 오류 — {type(e).__name__}: {e} (영상 저장은 계속)")
+                    chat = {"saved": False, "count": 0, "error": str(e)}
+                if chat and chat.get("saved"):
+                    item["chat"] = chat
+                    chats_saved += 1
+                    chats_messages += int(chat.get("count") or 0)
+                results.append(item)
             except CutError as e:
                 failures.append(f"{job['filename']}: {e}")
 
@@ -927,7 +1188,7 @@ def run(env_obj=None, runner=subprocess.run, http=http_request, token_getter=goo
         )
         sent = dm_sender(bot_token, user_id, payload)
         log(f"디스코드 DM {'보냄' if sent else '실패'}")
-    return {"ok": not failures, "uploaded": len(results), "failures": failures, "dm_sent": sent, "results": results}
+    return {"ok": not failures, "uploaded": len(results), "failures": failures, "dm_sent": sent, "results": results, "chats_saved": chats_saved, "chat_messages": chats_messages}
 
 
 def main():

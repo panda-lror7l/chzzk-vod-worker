@@ -771,5 +771,239 @@ class RunFlowTests(unittest.TestCase):
         # 스트림이 없으면 run 바깥 main() 이 오류 DM 을 보낸다 — 여기서는 예외가 CutError 인지만 확인.
 
 
+class ChatReplayTests(unittest.TestCase):
+    def _raw(self, ms, nick, content, *, code=1, status="NORMAL", extras=None, profile=None, uid="u1", mtime=1):
+        return {
+            "chatChannelId": "c1",
+            "messageTime": mtime,
+            "userIdHash": uid,
+            "content": content,
+            "extras": json.dumps(extras or {"chatType": "STREAMING"}),
+            "messageTypeCode": code,
+            "messageStatusType": status,
+            "profile": json.dumps(profile if profile is not None else {"nickname": nick}),
+            "playerMessageTime": ms,
+        }
+
+    def test_parse_replay_chat_filters_and_fields(self):
+        ok = cut.parse_replay_chat(self._raw(30500, "보관중", "캬", uid="u1"))
+        self.assertEqual(ok, {"sec": 30.5, "nick": "보관중", "text": "캬", "pay": 0, "kind": "chat"})
+        don = cut.parse_replay_chat(
+            self._raw(31000, "후원자", "잘 보고 있어요!", code=10, extras={"payAmount": 5000, "donationType": "CHAT"})
+        )
+        self.assertEqual((don["pay"], don["kind"], don["nick"], don["text"]), (5000, "donation", "후원자", "잘 보고 있어요!"))
+        # 실패한 미션 후원·금액 없는 후원은 제외
+        self.assertIsNone(cut.parse_replay_chat(self._raw(31100, "닉", "미션", code=10, extras={"payAmount": 1000, "donationType": "MISSION", "success": False})))
+        self.assertIsNone(cut.parse_replay_chat(self._raw(31150, "닉", "후원", code=10, extras={"donationType": "CHAT"})))
+        # 시스템(30)·구독(11)·빈 내용·비공개 상태·음수 시각은 제외
+        self.assertIsNone(cut.parse_replay_chat(self._raw(31200, "", "이모티콘 모드 OFF", code=30)))
+        self.assertIsNone(cut.parse_replay_chat(self._raw(31300, "닉", "구독!", code=11)))
+        self.assertIsNone(cut.parse_replay_chat(self._raw(31400, "닉", "   ")))
+        self.assertIsNone(cut.parse_replay_chat(self._raw(31500, "닉", "비공개", status="HIDDEN")))
+        self.assertIsNone(cut.parse_replay_chat(self._raw(-100, "닉", "대기실")))
+        anon = cut.parse_replay_chat(
+            self._raw(32000, "", "익명 후원", code=10, extras={"payAmount": 1000, "donationType": "CHAT", "nickname": ""})
+        )
+        self.assertEqual(anon["nick"], "익명")
+
+    def test_fetch_replay_chats_paging_range_and_dedupe(self):
+        p1 = [
+            self._raw(29000, "이전", "구간 전", uid="u0", mtime=1),
+            self._raw(30100, "가", "첫 메시지", uid="u1", mtime=2),
+            self._raw(30500, "나", "둘째", uid="u2", mtime=3),
+            self._raw(30100, "가", "첫 메시지", uid="u1", mtime=2),
+            self._raw(40000, "", "이모티콘 모드 OFF", code=30, uid="", mtime=4),
+        ]
+        p2 = [
+            self._raw(90050, "다", "셋째", uid="u3", mtime=5),
+            self._raw(120000, "라", "후원!", code=10, extras={"payAmount": 10000, "donationType": "CHAT"}, uid="u4", mtime=6),
+            self._raw(150000, "밖", "구간 끝과 같으면 제외", uid="u5", mtime=7),
+        ]
+        calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls.append((method, url, timeout))
+            self.assertEqual(method, "GET")
+            self.assertIn("/videos/16778353/chats?playerMessageTime=", url)
+            cursor = int(url.split("playerMessageTime=")[1].split("&")[0])
+            if cursor == 30000:
+                return 200, json.dumps({"code": 200, "content": {"videoChats": p1, "previousVideoChats": [], "nextPlayerMessageTime": 90000}}).encode(), {}
+            if cursor == 90000:
+                return 200, json.dumps({"code": 200, "content": {"videoChats": p2, "previousVideoChats": [], "nextPlayerMessageTime": 150000}}).encode(), {}
+            return 404, b"", {}
+
+        out = cut.fetch_replay_chats("16778353", 30, 150, http=fake_http, sleep=lambda s: None)
+        self.assertEqual(out["pages"], 2)
+        self.assertEqual(out["error"], "")
+        self.assertEqual([(int(m["sec"]), m["nick"]) for m in out["messages"]], [(30, "가"), (30, "나"), (90, "다"), (120, "라")])
+        self.assertEqual(len(calls), 2)
+
+    def test_fetch_replay_chats_failure_and_empty_do_not_raise(self):
+        calls = {"n": 0}
+
+        def flaky_http(url, method="GET", headers=None, data=None, timeout=60):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 200, json.dumps({"code": 200, "content": {"videoChats": [self._raw(30100, "가", "첫")], "nextPlayerMessageTime": 60000}}).encode(), {}
+            return 500, b"", {}
+
+        out = cut.fetch_replay_chats("1", 30, 120, http=flaky_http, sleep=lambda s: None)
+        self.assertEqual(len(out["messages"]), 1)
+        self.assertIn("http 500", out["error"])
+        self.assertEqual(out["pages"], 1)
+
+        out2 = cut.fetch_replay_chats("1", 30, 120, http=lambda *a, **k: (500, b"", {}))
+        self.assertEqual(out2["messages"], [])
+        self.assertIn("http 500", out2["error"])
+
+        empty = cut.fetch_replay_chats(
+            "1", 30, 120, http=lambda *a, **k: (200, json.dumps({"code": 200, "content": {"videoChats": []}}).encode(), {})
+        )
+        self.assertEqual((empty["messages"], empty["error"]), ([], ""))
+
+    def test_build_chat_text_header_lines_and_donation(self):
+        job = {"kind": "clip", "start": 30, "duration": 120, "pointTime": "00:02:30"}
+        chat = {
+            "messages": [
+                {"sec": 31.2, "nick": "보관중", "text": "캬\n두줄", "pay": 0, "kind": "chat"},
+                {"sec": 45.0, "nick": "후원자", "text": "잘 보고 있어요!", "pay": 10000, "kind": "donation"},
+            ],
+            "error": "",
+        }
+        text = cut.build_chat_text("16778353", "✨FANFARE✨", job, chat)
+        self.assertIn("치지직 다시보기 채팅 기록", text)
+        self.assertIn("방송: ✨FANFARE✨", text)
+        self.assertIn("영상: https://chzzk.naver.com/video/16778353", text)
+        self.assertIn("구간: 00:00:30 ~ 00:02:30 (00:02:30 기준 직전 120초)", text)
+        self.assertIn("메시지: 2개 (일반 1 · 후원 1)", text)
+        self.assertIn("[00:00:31] 보관중: 캬 두줄", text)
+        self.assertIn("[00:00:45] 후원자: 잘 보고 있어요! [후원 10,000원]", text)
+        self.assertNotIn("참고:", text)
+
+        partial = cut.build_chat_text("1", "방송", job, {**chat, "error": "채팅 API 오류 (http 500)"})
+        self.assertIn("참고: 채팅 API 오류 (http 500)", partial)
+
+    def test_chat_text_filename(self):
+        self.assertEqual(
+            cut.chat_text_filename("아라하시 타비 2026-12-21 클립 00-00-30~00-02-30.mp4"),
+            "아라하시 타비 2026-12-21 클립 00-00-30~00-02-30_채팅.txt",
+        )
+
+
+class ChatRunFlowTests(unittest.TestCase):
+    def _env(self):
+        return {
+            "VIDEO_NO": "16778353",
+            "MEMBER_ID": "tabi",
+            "MEMBER_NAME": "아라하시 타비",
+            "VIDEO_TITLE": "FANFARE",
+            "BROADCAST_DATE": "2026-12-21",
+            "JOBS_JSON": json.dumps([{"kind": "clip", "start": 83, "duration": 600}]),
+            "DISCORD_USER_ID": "940763046463291472",
+            "DISCORD_BOT_TOKEN": "bot-token",
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_REFRESH_TOKEN": "r1",
+            "GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP": "r2",
+        }
+
+    def _runner(self, cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"v" * 4096)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def _run(self, *, chat_status=200, text_upload_status=200, chat_msgs=None):
+        dm_calls = []
+        multipart_bodies = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if "about?" in url:
+                return 200, json.dumps({"storageQuota": {"limit": str(15 * 1024**3), "usage": "0"}, "user": {"emailAddress": "yongjiarc@gmail.com"}}).encode(), {}
+            if "/videos/16778353/chats?playerMessageTime=" in url:
+                if chat_status != 200:
+                    return chat_status, b"", {}
+                cursor = int(url.split("playerMessageTime=")[1].split("&")[0])
+                msgs = chat_msgs if chat_msgs is not None else [
+                    {
+                        "messageTime": 1,
+                        "userIdHash": "u1",
+                        "content": f"채팅 {cursor}",
+                        "extras": json.dumps({"chatType": "STREAMING"}),
+                        "messageTypeCode": 1,
+                        "messageStatusType": "NORMAL",
+                        "profile": json.dumps({"nickname": "시청자"}),
+                        "playerMessageTime": cursor + 500,
+                    }
+                ]
+                return 200, json.dumps({"code": 200, "content": {"videoChats": msgs, "nextPlayerMessageTime": 999000}}).encode(), {}
+            if "uploadType=resumable" in url:
+                return 200, b"", {"Location": "https://upload.example/v1"}
+            if url == "https://upload.example/v1":
+                return 200, json.dumps({"id": "f1", "name": "x.mp4", "webViewLink": "https://drive.google.com/file/d/f1/view"}).encode(), {}
+            if "uploadType=multipart" in url:
+                multipart_bodies.append(data or b"")
+                if text_upload_status != 200:
+                    return text_upload_status, b"", {}
+                return 200, json.dumps({"id": "t1", "name": "chat.txt", "webViewLink": "https://drive.google.com/file/d/t1/view", "size": "10"}).encode(), {}
+            if method == "GET" and "/files?q=" in url:
+                return 200, json.dumps({"files": [{"id": "foldA", "name": cut.DRIVE_FOLDER_NAME}]}).encode(), {}
+            return 500, b"", {}
+
+        meta = {"videoNo": 16778353, "videoTitle": "FANFARE", "duration": 683, "videoId": "vid", "inKey": "key"}
+        with mock.patch.object(cut, "fetch_video_meta", return_value=meta), \
+                mock.patch.object(cut, "fetch_playback", return_value=playback_json()), \
+                mock.patch.object(cut, "ensure_folder", return_value="foldA"):
+            out = cut.run(
+                self._env(),
+                runner=self._runner,
+                http=fake_http,
+                token_getter=lambda *a, **k: "tok-primary",
+                quota_getter=lambda *a, **k: {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+                dm_sender=lambda t, u, p: dm_calls.append(p) or True,
+            )
+        return out, dm_calls, multipart_bodies
+
+    def test_run_uploads_chat_txt_and_mentions_in_dm(self):
+        out, dm_calls, bodies = self._run()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 1)
+        self.assertEqual(out["chats_saved"], 1)
+        self.assertEqual(out["chat_messages"], 1)
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("아라하시 타비 2026-12-21 클립 00-01-23~00-11-23_채팅.txt", bodies[0].decode("utf-8"))
+        self.assertIn("[00:01:23] 시청자: 채팅 83000", bodies[0].decode("utf-8"))
+        self.assertIn('"parents": ["foldA"]', bodies[0].decode("utf-8"))
+        desc = dm_calls[0]["embeds"][0]["description"]
+        self.assertIn("💬 채팅 1개", desc)
+        self.assertIn("https://drive.google.com/file/d/t1/view", desc)
+
+    def test_run_keeps_video_when_chat_api_fails(self):
+        out, dm_calls, bodies = self._run(chat_status=500)
+        self.assertTrue(out["ok"], "채팅 실패가 영상 저장을 막으면 안 된다")
+        self.assertEqual(out["uploaded"], 1)
+        self.assertEqual(out["failures"], [])
+        self.assertEqual(out["chats_saved"], 0)
+        self.assertEqual(bodies, [])
+        self.assertIn("drive.google.com/file/d/f1/view", dm_calls[0]["embeds"][0]["description"])
+
+    def test_run_keeps_video_when_chat_txt_upload_fails(self):
+        out, dm_calls, bodies = self._run(text_upload_status=500)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 1)
+        self.assertEqual(out["failures"], [])
+        self.assertEqual(out["chats_saved"], 0)
+        self.assertEqual(len(bodies), 1, "txt 업로드를 시도했지만 실패해도 영상은 저장")
+        desc = dm_calls[0]["embeds"][0]["description"]
+        self.assertIn("drive.google.com/file/d/f1/view", desc)
+        self.assertNotIn("💬 채팅", desc)
+
+    def test_run_with_zero_chats_skips_txt_but_saves_video(self):
+        out, dm_calls, bodies = self._run(chat_msgs=[])
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 1)
+        self.assertEqual(out["chats_saved"], 0)
+        self.assertEqual(bodies, [])
+        self.assertIn("drive.google.com/file/d/f1/view", dm_calls[0]["embeds"][0]["description"])
+
+
 if __name__ == "__main__":
     unittest.main()
