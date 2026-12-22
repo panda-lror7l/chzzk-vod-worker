@@ -416,7 +416,14 @@ def extract_job(meta, job, workdir, sources=None, playback=None, runner=subproce
                 os.remove(out_path)
             except OSError:
                 pass
-        last_error = CutError(f"ffmpeg 실패 (code {getattr(proc, 'returncode', '?')})")
+        stderr_tail = ""
+        try:
+            stderr_tail = " / ".join((proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:])[:400]
+        except Exception:  # noqa: BLE001
+            stderr_tail = ""
+        if stderr_tail:
+            log(f"ffmpeg 오류 · {job['filename']} · {source['kind']} {source['height']}p — {stderr_tail}")
+        last_error = CutError(f"ffmpeg 실패 (code {getattr(proc, 'returncode', '?')})" + (f": {stderr_tail[:200]}" if stderr_tail else ""))
     raise last_error
 
 
