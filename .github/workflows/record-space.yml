@@ -2,7 +2,7 @@ name: record-space
 
 # X(트위터) 스페이스 실시간 녹음 — 개인 봇의 /스페이스감시 와 Bot-Hosting(tabi-presence) 감시기가 부른다.
 #   · X 내부 API(AudioSpaceById·live_video_stream) + ffmpeg 로 라이브 스페이스 오디오를 m4a 로 녹음한다(최대 345분).
-#   · 구글 드라이브 yongjiarc@gmail.com → 예비 tabilove.0907.bboong@gmail.com 순으로 용량을 보고
+#   · 구글 드라이브 tabilove.0907.bboong@gmail.com 전용(X 스페이스는 이 계정에만 저장)
 #     `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올린다.
 #   · 시작·완료·실패를 지용님 디스코드 DM 으로 알린다.
 #   · X_AUTH_TOKEN · X_CT0 (X 계정의 auth_token · ct0 쿠키) 가 필요하다(없으면 한국어 실패 DM).
