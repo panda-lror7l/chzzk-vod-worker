@@ -1319,5 +1319,188 @@ class CafeReviewTests(unittest.TestCase):
         self.assertTrue(all(f == summarize.CAFE_STATUS_FOOTER for f in footers))
 
 
+class AccurateDigestTests(unittest.TestCase):
+    META = {
+        "videoNo": "16614495",
+        "videoTitle": "송년회 잡담",
+        "duration": 14400,
+        "channel": {"channelName": "아라하시 타비"},
+        "publishDate": "2026-12-24 23:00:00",
+        "readCount": 10,
+        "thumbnailImageUrl": "",
+    }
+
+    def test_select_digest_windows_opens_with_opening_and_adds_top_peaks(self):
+        chat = {
+            "peaks": [
+                {"start": 4000, "end": 4120, "count": 80},
+                {"start": 8000, "end": 8120, "count": 120},
+                {"start": 300, "end": 420, "count": 999},
+                {"start": 11000, "end": 11120, "count": 20},
+            ]
+        }
+        windows = summarize.select_digest_windows(14400, chat, max_seconds=1800)
+        self.assertEqual(windows[0]["start"], 0)
+        self.assertEqual(windows[0]["kind"], "opening")
+        self.assertEqual(windows[0]["duration"], 1200)
+        # 오프닝 안의 피크(300초)는 중복으로 잡지 않는다.
+        self.assertTrue(all(w["start"] >= 1200 for w in windows[1:]))
+        # 화력이 센 피크부터 채워진다(120 -> 80).
+        starts = [w["start"] for w in windows if w["kind"] == "peak"]
+        self.assertIn(7970, starts)
+        self.assertIn(3970, starts)
+        self.assertLessEqual(sum(w["duration"] for w in windows), 1800)
+        self.assertEqual(windows, sorted(windows, key=lambda w: w["start"]))
+
+    def test_select_digest_windows_short_or_unknown_duration(self):
+        self.assertEqual(
+            summarize.select_digest_windows(600, None, max_seconds=1800),
+            [{"start": 0, "duration": 600, "kind": "opening"}],
+        )
+        self.assertEqual(
+            summarize.select_digest_windows(0, None),
+            [{"start": 0, "duration": summarize.AUTO_DIGEST_OPENING_SECONDS, "kind": "opening"}],
+        )
+        capped = summarize.select_digest_windows(14400, {"peaks": [{"start": 5000, "end": 5120, "count": 50}]}, max_seconds=900)
+        self.assertLessEqual(sum(w["duration"] for w in capped), 900)
+        self.assertEqual(capped[0]["duration"], 900)
+
+    def test_accurate_prompt_requires_timestamps_quotes_and_forbids_guessing(self):
+        prompt = summarize.build_accurate_digest_prompt(
+            self.META,
+            "- 채팅 100개",
+            '[00:05:10] (turbo) 안녕하세요\n[00:21:00] 오늘은 송년회예요',
+            "전사 모델: whisper-large-v3 · 일부 (turbo) 폴백 포함",
+            [{"start": 0, "duration": 1200, "kind": "opening"}, {"start": 3600, "duration": 120, "kind": "peak"}],
+        )
+        for needle in [
+            "[불분명]",
+            "[HH:MM:SS]",
+            "원문 인용",
+            "지어내지 마",
+            "채팅 반응",
+            "(turbo)",
+            "whisper-large-v3",
+            "## 🎙️ 오프닝 토크",
+            "## 🔥 채팅 반응이 몰린 구간",
+            "## ❓ 불분명한 부분",
+            "00:00:00~00:20:00(오프닝)",
+        ]:
+            self.assertIn(needle, prompt)
+        self.assertNotIn("표는 쓰지 말고 불릿과 번호 목록만 써", prompt)
+
+    def test_audit_accurate_summary_counts_grounded_bullets(self):
+        text = (
+            "## 🎙️ 오프닝 토크\n"
+            "- [00:05:10] \"오늘은 송년회예요\" — 송년회 얘기\n"
+            "- [01:00:00] (turbo 폴백) \"추측 문장\" — 설명\n"
+            "- 그냥 불릿\n"
+            "## ❓ 불분명한 부분\n"
+            "- [00:10:00] [불분명] 잘 안 들림\n"
+        )
+        report = summarize.audit_accurate_summary(text)
+        self.assertEqual(report["bullets"], 4)
+        self.assertEqual(report["grounded"], 2)
+
+    def test_transcribe_chunks_supports_window_offsets_and_model_tags(self):
+        chunks = [
+            {"path": "w0.mp3", "offset": 1200, "duration": 600},
+            {"path": "w1.mp3", "offset": 3600, "duration": 600},
+        ]
+        seen_models = []
+
+        def fake_whisper(path, model, api_key, prompt=""):
+            seen_models.append((path, model))
+            if path == "w1.mp3" and model == "whisper-large-v3":
+                return 429, None
+            return 200, {
+                "text": path,
+                "segments": [{"start": 0, "end": 2, "text": path, "avg_logprob": -0.1}],
+            }
+
+        with mock.patch.object(summarize, "whisper_chunk", side_effect=fake_whisper):
+            text, covered, reason = summarize.transcribe_chunks(
+                chunks, "key", 1200, tag_models=True
+            )
+        self.assertEqual(reason, "")
+        self.assertEqual(covered, 4)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "[00:20:00] w0.mp3")
+        self.assertEqual(lines[1], "[01:00:00] (turbo) w1.mp3")
+        self.assertIn(("w1.mp3", "whisper-large-v3-turbo"), seen_models)
+
+    def test_main_auto_digest_uses_focused_windows_and_accurate_prompt(self):
+        captured = {}
+        titles = []
+        messages = [
+            (1.0, "ㅋㅋㅋㅋ", "common", "a", 0),
+            (4000.0, "대박", "common", "b", 0),
+            (4010.0, "ㅋㅋ", "common", "c", 0),
+            (4020.0, "와", "common", "d", 0),
+        ]
+
+        def fake_gemini(prompt, key):
+            captured["prompt"] = prompt
+            return "## 🎯 한 줄 요약\n송년회 방송\n\n## 🎙️ 오프닝 토크\n- [00:05:00] \"인사\" — 인사", "gemini"
+
+        def fake_send(token, channel_id, meta, summ, requester, label, notice):
+            captured["label"] = label
+            captured["notice"] = notice
+            return True
+
+        def fake_patch(token, channel_id, message_id, payload):
+            titles.append(payload["embeds"][0]["title"])
+            captured.setdefault("lines", []).append(payload["embeds"][0].get("description") or "")
+            return True
+
+        env = {
+            "VIDEO_NO": "16614495",
+            "DISCORD_CHANNEL_ID": "123456789",
+            "DISCORD_BOT_TOKEN": "tok",
+            "STATUS_MESSAGE_ID": "987654321",
+            "REQUESTER_TAG": "auto",
+            "MODE": "auto_digest",
+            "GEMINI_API_KEY": "gem",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            summarize, "StatusReporter", MainFlowTests.FastReporter
+        ), mock.patch.object(
+            summarize, "fetch_video_meta", return_value=dict(self.META)
+        ), mock.patch.object(summarize, "fetch_chats", return_value=(messages, True)), mock.patch.object(
+            summarize, "extract_window_audio", return_value=[{"path": "/tmp/w0.mp3", "offset": 0, "duration": 1200}]
+        ) as extract, mock.patch.object(
+            summarize, "extract_audio"
+        ) as plain_extract, mock.patch.object(
+            summarize,
+            "transcribe_chunks",
+            return_value=("[00:05:00] (turbo) 인사", 400, ""),
+        ) as transcribe, mock.patch.object(
+            summarize, "gemini_generate", side_effect=fake_gemini
+        ), mock.patch.object(summarize, "send_summary", side_effect=fake_send), mock.patch.object(
+            summarize, "save_transcript_to_bot", return_value=False
+        ), mock.patch.object(summarize, "discord_upload_file", return_value=(200, {})), mock.patch.object(
+            summarize, "patch_discord_message", side_effect=fake_patch
+        ):
+            code = summarize.main()
+        self.assertEqual(code, 0)
+        plain_extract.assert_not_called()
+        extract.assert_called_once()
+        windows = extract.call_args[0][2]
+        self.assertEqual(windows[0]["kind"], "opening")
+        self.assertTrue(transcribe.call_args.kwargs.get("tag_models"))
+        self.assertIn("원문 인용", captured["prompt"])
+        self.assertIn("[불분명]", captured["prompt"])
+        self.assertIn("전사 모델: whisper-large-v3 · 일부 (turbo) 폴백 포함", captured["prompt"])
+        self.assertIn("정확 모드", captured["label"])
+        self.assertIn("turbo", captured["notice"])
+        self.assertIn("AI가 정확 모드로 요약하고 있어요…", "\n".join(captured.get("lines") or []))
+
+    def test_workflow_has_auto_digest_mode_and_accurate_env(self):
+        text = (ROOT / ".github" / "workflows" / "summarize.yml").read_text(encoding="utf-8")
+        self.assertIn("- auto_digest", text)
+        self.assertIn("ACCURATE_HIGHLIGHT: ${{ inputs.mode == 'auto_digest' && '1' || '0' }}", text)
+        self.assertIn("AUTO_DIGEST_MAX_SECONDS", text)
+
+
 if __name__ == "__main__":
     unittest.main()

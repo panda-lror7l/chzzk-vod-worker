@@ -36,6 +36,14 @@ WHISPER_NO_SPEECH_THRESHOLD = 0.6
 WHISPER_LOGPROB_THRESHOLD = -1.0
 WHISPER_COMPRESSION_THRESHOLD = 2.4
 
+# 정확 모드(auto_digest) — 방송 전체를 무작정 전사하지 않고 오프닝 토크 + 채팅 화력 피크만 집중 전사한다.
+AUTO_DIGEST_OPENING_SECONDS = 1200  # 오프닝 토크 20분
+AUTO_DIGEST_MAX_SECONDS = 1800  # 정확 모드 전사 상한 (오프닝 + 채팅 피크 합계 30분)
+AUTO_DIGEST_TOP_PEAKS = 6
+AUTO_DIGEST_PEAK_PAD_SECONDS = 30
+AUTO_DIGEST_MERGE_GAP_SECONDS = 45
+WHISPER_MAIN_MODEL = "whisper-large-v3"
+
 # 스텔라이브 멤버 (full name, short name, fandom) — Whisper 발음 힌트용
 STELLIVE_MEMBERS = (
     ("아야츠노 유니", "유니", "아르냥"),
@@ -587,6 +595,210 @@ def extract_audio(meta, workdir, max_seconds):
     raise last_error
 
 
+def auto_digest_max_seconds():
+    raw = env("AUTO_DIGEST_MAX_SECONDS", str(AUTO_DIGEST_MAX_SECONDS))
+    try:
+        value = int(float(raw))
+    except ValueError:
+        value = AUTO_DIGEST_MAX_SECONDS
+    if value <= 0:
+        value = AUTO_DIGEST_MAX_SECONDS
+    return max(300, min(7200, value))
+
+
+def select_digest_windows(
+    duration_sec,
+    chat=None,
+    opening_seconds=AUTO_DIGEST_OPENING_SECONDS,
+    max_seconds=None,
+    top_peaks=AUTO_DIGEST_TOP_PEAKS,
+    pad_seconds=AUTO_DIGEST_PEAK_PAD_SECONDS,
+):
+    """정확 모드 전사 구간 — 오프닝 토크 + 채팅 화력 피크만 골라 시간순으로 돌려준다.
+
+    각 항목: {"start": 초, "duration": 초, "kind": "opening"|"peak", "count"?: 피크 채팅 수}
+    합계 길이는 max_seconds 를 넘지 않는다.
+    """
+    if max_seconds is None:
+        max_seconds = AUTO_DIGEST_MAX_SECONDS
+    try:
+        cap = max(60, int(max_seconds))
+        dur = max(0, int(duration_sec or 0))
+        opening_limit = max(1, int(opening_seconds))
+    except (TypeError, ValueError):
+        cap, dur, opening_limit = AUTO_DIGEST_MAX_SECONDS, 0, AUTO_DIGEST_OPENING_SECONDS
+    if dur <= 0:
+        return [{"start": 0, "duration": min(opening_limit, cap), "kind": "opening"}]
+
+    opening = max(1, min(opening_limit, dur, cap))
+    intervals = [{"start": 0, "duration": opening, "kind": "opening"}]
+
+    peaks = []
+    if isinstance(chat, dict):
+        for peak in chat.get("peaks") or []:
+            if not isinstance(peak, dict):
+                continue
+            try:
+                start = max(0, int(float(peak.get("start") or 0)))
+                end = int(float(peak.get("end") or (start + 120)))
+                count = int(peak.get("count") or 0)
+            except (TypeError, ValueError):
+                continue
+            if end <= start:
+                end = start + 120
+            if count <= 0:
+                continue
+            peaks.append((count, start, end))
+    peaks.sort(key=lambda p: (-p[0], p[1]))
+
+    used_peaks = 0
+    for count, pstart, pend in peaks:
+        if used_peaks >= max(0, int(top_peaks)):
+            break
+        if pstart < opening:
+            continue
+        start = max(opening, pstart - pad_seconds)
+        end = min(dur, pend + pad_seconds)
+        if end <= start:
+            continue
+        intervals.append({"start": start, "duration": end - start, "kind": "peak", "count": count})
+        used_peaks += 1
+
+    intervals.sort(key=lambda w: (w["start"], w["duration"]))
+    merged = []
+    for w in intervals:
+        w_end = w["start"] + w["duration"]
+        if merged and w["start"] <= merged[-1]["start"] + merged[-1]["duration"] + AUTO_DIGEST_MERGE_GAP_SECONDS:
+            last = merged[-1]
+            last_end = max(last["start"] + last["duration"], w_end)
+            last["duration"] = last_end - last["start"]
+            last["count"] = max(int(last.get("count") or 0), int(w.get("count") or 0))
+        else:
+            merged.append(dict(w))
+
+    while sum(w["duration"] for w in merged) > cap:
+        excess = sum(w["duration"] for w in merged) - cap
+        peaks_left = [w for w in merged if w["kind"] == "peak"]
+        if not peaks_left:
+            merged[0]["duration"] = max(1, merged[0]["duration"] - excess)
+            break
+        victim = min(peaks_left, key=lambda w: (int(w.get("count") or 0), w["start"]))
+        if victim["duration"] <= excess:
+            merged.remove(victim)
+        else:
+            victim["duration"] -= excess
+            break
+
+    return [
+        {
+            "start": max(0, int(w["start"])),
+            "duration": max(1, int(w["duration"])),
+            "kind": w.get("kind") or "peak",
+            **(
+                {"count": int(w["count"])}
+                if w.get("kind") == "peak" and w.get("count")
+                else {}
+            ),
+        }
+        for w in sorted(merged, key=lambda x: x["start"])
+        if w["duration"] >= 1
+    ]
+
+
+def extract_window_audio(meta, workdir, windows):
+    """정확 모드 — 고른 구간만 ffmpeg 로 잘라 mp3 청크 목록으로 만든다.
+
+    반환: [{"path", "offset", "duration", "window", "index"}] (offset 은 영상 기준 초)
+    """
+    if not windows:
+        raise AudioError("전사할 구간이 없어요")
+    playback = fetch_playback(meta)
+    sources = pick_sources(playback)
+    if not sources:
+        raise AudioError("재생 스트림을 찾지 못했어요")
+    out = []
+    last_error = AudioError("음성 스트림을 내려받지 못했어요")
+    for wi, win in enumerate(windows):
+        start = max(0, int(win.get("start") or 0))
+        duration = max(1, int(win.get("duration") or 0))
+        prefix = f"chunk_{wi:02d}_"
+        pattern = os.path.join(workdir, prefix + "%03d.mp3")
+        got = None
+        for kind, source_url in sources[:4]:
+            for name in os.listdir(workdir):
+                if name.startswith(prefix) and name.endswith(".mp3"):
+                    os.remove(os.path.join(workdir, name))
+            common = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+            tail = [
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "32k",
+                "-f",
+                "segment",
+                "-segment_time",
+                str(CHUNK_SECONDS),
+                "-reset_timestamps",
+                "1",
+                "-y",
+                pattern,
+            ]
+            try:
+                if kind == "mp4":
+                    headers = "Referer: https://chzzk.naver.com/\r\nUser-Agent: " + USER_AGENT + "\r\n"
+                    cmd = common + ["-ss", str(start), "-t", str(duration), "-headers", headers, "-i", source_url] + tail
+                else:
+                    playlist_path = os.path.join(workdir, f"audio_{wi:02d}.m3u8")
+                    rewrite_playlist(source_url, playlist_path)
+                    cmd = (
+                        common
+                        + ["-ss", str(start), "-t", str(duration), "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-i", playlist_path]
+                        + tail
+                    )
+                try:
+                    proc = subprocess.run(
+                        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=max(300, int(duration * 2))
+                    )
+                except subprocess.TimeoutExpired:
+                    last_error = AudioError("음성 추출 시간이 너무 오래 걸려요")
+                    continue
+                except FileNotFoundError:
+                    raise AudioError("ffmpeg 이 없어요")
+                chunks = sorted(
+                    os.path.join(workdir, name)
+                    for name in os.listdir(workdir)
+                    if name.startswith(prefix) and name.endswith(".mp3")
+                )
+                chunks = [c for c in chunks if os.path.getsize(c) > 1000]
+                if chunks and (proc.returncode == 0 or len(chunks) >= 1):
+                    got = chunks
+                    break
+                if proc.returncode != 0:
+                    last_error = AudioError("음성 스트림을 내려받지 못했어요")
+            except AudioError as e:
+                last_error = e
+            except Exception:
+                last_error = AudioError("음성 스트림을 내려받지 못했어요")
+        if not got:
+            raise last_error
+        for ci, path in enumerate(got):
+            out.append(
+                {
+                    "path": path,
+                    "offset": start + ci * CHUNK_SECONDS,
+                    "duration": duration,
+                    "window": dict(win),
+                    "index": len(out),
+                }
+            )
+    return out
+
+
 def encode_multipart(fields, files):
     boundary = "----" + uuid.uuid4().hex
     parts = []
@@ -871,6 +1083,7 @@ def transcribe_chunks(
     started_at=None,
     clock=None,
     prompt="",
+    tag_models=False,
 ):
     collected_segments = []
     covered = 0
@@ -885,7 +1098,7 @@ def transcribe_chunks(
     fallback = False
     local_model = None
 
-    for index, path in enumerate(chunks):
+    for index, chunk in enumerate(chunks):
         if now() - started >= budget:
             reason = "time_budget"
             _emit_transcribe_status(
@@ -898,10 +1111,18 @@ def transcribe_chunks(
                 message="실행 시간 한도에 도달해 전사를 마무리했어요",
             )
             break
-        offset = index * chunk_seconds
+        if isinstance(chunk, dict):
+            path = str(chunk.get("path") or chunk.get("file") or "")
+            offset = float(chunk.get("offset") if chunk.get("offset") is not None else index * chunk_seconds)
+            window_duration = float(chunk.get("duration") or 0)
+        else:
+            path = chunk
+            offset = index * chunk_seconds
+            window_duration = 0
         current = index + 1
         result = None
         engine_local = local_mode
+        model_used = ""
         groq_status = 0
         groq_auth_failed = False
 
@@ -911,6 +1132,7 @@ def transcribe_chunks(
                     status, data = whisper_chunk(path, model, api_key, prompt=whisper_prompt)
                     if status == 200 and isinstance(data, dict):
                         result = data
+                        model_used = model
                         break
                     groq_status = status
                     if status == 429:
@@ -999,6 +1221,7 @@ def transcribe_chunks(
                 )
                 result = transcribe_local_chunk(local_model, path, initial_prompt=whisper_prompt)
                 engine_local = True
+                model_used = "local"
             except ImportError:
                 reason = "local_unavailable"
                 log("faster-whisper is not installed")
@@ -1032,22 +1255,29 @@ def transcribe_chunks(
                 start = offset + float(seg.get("start") or 0)
                 end = offset + float(seg.get("end") or seg.get("start") or 0)
                 item = {"start": start, "end": end, "text": seg_text}
+                if model_used:
+                    item["model"] = model_used
                 for metric in ("no_speech_prob", "avg_logprob", "compression_ratio"):
                     value = seg.get(metric)
                     if isinstance(value, (int, float)):
                         item[metric] = float(value)
                 collected_segments.append(item)
         elif text:
-            collected_segments.append(
-                {"start": float(offset), "end": float(offset + chunk_seconds), "text": text}
-            )
+            fallback_end = float(offset + (window_duration or chunk_seconds))
+            item = {"start": float(offset), "end": fallback_end, "text": text}
+            if model_used:
+                item["model"] = model_used
+            collected_segments.append(item)
         chunk_len = None
         if isinstance(segments, list) and segments:
             try:
                 chunk_len = float(segments[-1].get("end") or 0)
             except Exception:
                 chunk_len = None
-        covered += int(chunk_len) if chunk_len else chunk_seconds
+        if window_duration > 0:
+            covered += int(min(chunk_len, window_duration)) if chunk_len else int(window_duration)
+        else:
+            covered += int(chunk_len) if chunk_len else chunk_seconds
         log(f"transcribe chunk {index + 1}/{total} ok ({'local' if engine_local else 'groq'})")
         if on_chunk:
             try:
@@ -1066,8 +1296,20 @@ def transcribe_chunks(
     cleaned_segments = clean_transcript_segments(collected_segments)
     if len(cleaned_segments) != len(collected_segments):
         log(f"transcript filter: {len(collected_segments)} → {len(cleaned_segments)} segments")
+    def model_tag(seg):
+        if not tag_models:
+            return ""
+        model = str(seg.get("model") or "")
+        if not model or model == WHISPER_MAIN_MODEL:
+            return ""
+        if model == "local":
+            return "(로컬 AI) "
+        if "turbo" in model:
+            return "(turbo) "
+        return ""
+
     transcript_lines = [
-        f"[{fmt_ts(seg.get('start') or 0)}] {seg['text']}" for seg in cleaned_segments
+        f"[{fmt_ts(seg.get('start') or 0)}] {model_tag(seg)}{seg['text']}" for seg in cleaned_segments
     ]
     return "\n".join(transcript_lines), covered, reason
 
@@ -1122,6 +1364,10 @@ GROQ_SYSTEM_DEFAULT = "너는 치지직 다시보기 방송을 정리해 주는 
 GROQ_SYSTEM_CAFE_REVIEW = (
     "너는 치지직 다시보기를 본 팬이야. 네이버 카페에 올릴 팬 후기를 마크다운 없이 순수 텍스트로 "
     "자연스럽고 담백하게 써. 딱딱한 AI 말투와 상투적인 문장은 쓰지 마. 한국어로 답해."
+)
+GROQ_SYSTEM_ACCURATE = (
+    "너는 치지직 다시보기 전사 대본을 검증하며 요약하는 편집자야. 자료에 실제로 나온 말만 쓰고, "
+    "불확실한 부분은 지어내지 말고 [불분명]으로 표시해. 모든 불릿에는 [시점]과 원문 짧은 인용을 달아. 한국어로 답해."
 )
 
 
@@ -1218,6 +1464,105 @@ def build_prompt(meta, chat_text, transcript, mode, transcript_note):
         "- ...",
     ]
     return "\n".join(lines)
+
+
+ACCURATE_BULLET_TS_RE = re.compile(r"^\s*[-•]\s*\[(?:\d{1,2}:)?\d{2}:\d{2}\]")
+ACCURATE_QUOTE_RE = re.compile(r"[\"“”'‘’「」]")
+
+
+def build_accurate_digest_prompt(meta, chat_text, transcript, transcript_note, windows=None):
+    """정확 모드 요약 프롬프트 — 시점·원문 인용 근거와 환각 금지를 강제한다."""
+    meta = meta if isinstance(meta, dict) else {}
+    title = meta.get("videoTitle") or ""
+    channel = (meta.get("channel") or {}).get("channelName") or ""
+    duration = int(meta.get("duration") or 0)
+    tags = ", ".join(meta.get("tags") or [])
+    category = meta.get("videoCategoryValue") or meta.get("videoCategory") or ""
+    window_text = ""
+    if isinstance(windows, list) and windows:
+        parts = []
+        for w in windows:
+            try:
+                start = int(w.get("start") or 0)
+                end = start + int(w.get("duration") or 0)
+            except (TypeError, ValueError):
+                continue
+            label = "오프닝" if w.get("kind") == "opening" else "채팅 피크"
+            parts.append(f"{fmt_ts(start)}~{fmt_ts(end)}({label})")
+        if parts:
+            window_text = " · 전사 구간: " + ", ".join(parts)
+    lines = [
+        "너는 치지직 다시보기 방송을 ‘확인 가능한 사실만’ 정리하는 검증 담당 편집자야.",
+        "아래 자료(채팅 분석 + 음성 전사 대본)에 실제로 적힌 내용만 근거로 요약해 줘.",
+        "",
+        "[영상 정보]",
+        f"- 제목: {title}",
+        f"- 채널: {channel}",
+        f"- 길이: {fmt_duration(duration)}",
+        f"- 방송일: {meta.get('publishDate') or ''}",
+        f"- 카테고리: {category}",
+        f"- 태그: {tags}",
+        "- 정리 모드: 정확 모드 (오프닝 토크 + 채팅 화력 피크 집중 전사)",
+        "",
+        "[채팅 분석 내용]",
+        chat_text,
+        "",
+        "[음성 전사 대본]",
+    ]
+    if transcript:
+        if transcript_note:
+            lines.append(transcript_note)
+        if window_text:
+            lines.append(window_text.strip())
+        lines.append(transcript[:800000])
+    else:
+        lines.append("음성 전사 없음 — 채팅 분석만으로는 스트리머 발언을 확인할 수 없어.")
+    lines += [
+        "",
+        "[절대 지킬 규칙]",
+        "- 자료에 실제로 나온 말과 일치하는 내용만 써. 자료에 없는 사실·추측·확대 해석은 절대 지어내지 마.",
+        "- 확인할 수 없거나 전사가 깨진 부분은 억지로 메우지 말고 `[불분명]`이라고 표시하거나 생략해.",
+        "- 전사 대본은 `[시점]` 뒤에 스트리머가 한 말, 채팅 분석은 시청자 반응이야. 이 둘을 섞지 마.",
+        "  · 스트리머 발언은 반드시 음성 전사 대본에서 인용하고, 채팅은 ‘채팅 반응:’이라고 붙여.",
+        "  · 채팅에 난 단어·농담을 스트리머가 말한 것처럼 쓰지 마.",
+        "- 모든 요약 불릿은 반드시 맨 앞에 영상 기준 `[HH:MM:SS]` 시점(1시간 미만 구간은 `[MM:SS]`도 가능)을 적고,",
+        "  전사 대본에서 확인되는 짧은 원문 인용을 큰따옴표로 이어서 적어: `- [00:12:34] \"원문 짧은 인용\" — 설명`.",
+        "  인용은 25자 안팎으로 짧게, 대본과 표현을 바꾸지 말고 그대로 옮겨.",
+        "- `(turbo)` 또는 `(로컬 AI)` 표시가 붙은 줄은 폴백 전사라 정확도가 낮아.",
+        "  가능하면 표시 없는 whisper-large-v3 줄을 우선하고, 폴백 줄을 인용할 때는 설명에 `(turbo 폴백)`처럼 밝혀.",
+        "- 받아쓰기가 어색한 문장·오타·알아볼 수 없는 자동 자막 조각은 그대로 인용하지 말고 [불분명]으로 처리해.",
+        "- 자료에 없는 고유명사(노래·게임·인물·에피소드·프로그램 이름)는 지어내지 말고 `[불분명]`이라고 적어.",
+        "- 한국어로, 표·코드블록 없이 불릿만 써. 부가 설명은 간결하게.",
+        "- 아래 제목과 순서를 그대로 지켜. 한 줄 요약은 불릿이 아니라 한두 문장으로 써.",
+        "",
+        "## 🎯 한 줄 요약",
+        "(어떤 방송이었는지 확인된 내용만 한두 문장으로)",
+        "",
+        "## 🎙️ 오프닝 토크",
+        "- [00:00:00] \"전사 원문 인용\" — 무슨 이야기였는지",
+        "",
+        "## 🔥 채팅 반응이 몰린 구간",
+        "- [00:00:00] \"전사 원문 인용\" — 설명 (채팅 반응: ...)",
+        "",
+        "## 📝 그 밖에 확인된 내용",
+        "- [00:00:00] \"전사 원문 인용\" — 설명",
+        "",
+        "## ❓ 불분명한 부분",
+        "- [00:00:00] [불분명] 왜 불분명한지 짧게 (없으면 ‘없음’)",
+    ]
+    return "\n".join(lines)
+
+
+def audit_accurate_summary(text):
+    """정확 모드 요약의 불릿이 시점과 인용을 갖췄는지 세어 본다(로그·검증용)."""
+    bullets = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or not (line.startswith("- ") or line.startswith("• ")):
+            continue
+        bullets.append(line)
+    grounded = [b for b in bullets if ACCURATE_BULLET_TS_RE.match(b) and ACCURATE_QUOTE_RE.search(b)]
+    return {"bullets": len(bullets), "grounded": len(grounded)}
 
 
 def fallback_summary(meta, chat):
@@ -1875,9 +2220,11 @@ def main():
     channel_id = env("DISCORD_CHANNEL_ID")
     requester = env("REQUESTER_TAG")[:60]
     mode = env("MODE", "auto")
-    if mode not in ("auto", "chat_only", "cafe_review"):
+    if mode not in ("auto", "chat_only", "cafe_review", "auto_digest"):
         mode = "auto"
     cafe_mode = mode == "cafe_review"
+    accurate_flag = env("ACCURATE_HIGHLIGHT").lower() in ("1", "true", "yes", "on")
+    accurate_mode = (not cafe_mode) and (mode == "auto_digest" or accurate_flag)
     tone_label = normalize_cafe_tone(env("TONE"))
     titles = CAFE_STATUS_TITLES if cafe_mode else STATUS_TITLES
     footer = CAFE_STATUS_FOOTER if cafe_mode else STATUS_FOOTER
@@ -1961,14 +2308,29 @@ def main():
         notice = ""
         covered = 0
         reason = ""
-        if mode in ("auto", "cafe_review"):
+        digest_windows = []
+        if mode in ("auto", "cafe_review", "auto_digest"):
             try:
                 status.update(
                     titles["audio"], base_lines + ["• 오디오 추출 중…"], force=True, url=video_url
                 )
                 with tempfile.TemporaryDirectory(prefix="vod_") as workdir:
                     log("audio: extracting")
-                    chunks = extract_audio(meta, workdir, max_audio_seconds)
+                    if accurate_mode:
+                        digest_windows = select_digest_windows(
+                            duration_sec, chat, max_seconds=auto_digest_max_seconds()
+                        )
+                        total_window = sum(int(w["duration"]) for w in digest_windows)
+                        log(
+                            f"accurate: {len(digest_windows)} window(s) total={total_window}s "
+                            + ", ".join(
+                                f"{w['kind']}:{fmt_ts(w['start'])}~{fmt_ts(w['start'] + w['duration'])}"
+                                for w in digest_windows
+                            )
+                        )
+                        chunks = extract_window_audio(meta, workdir, digest_windows)
+                    else:
+                        chunks = extract_audio(meta, workdir, max_audio_seconds)
                     log(f"audio: {len(chunks)} chunk(s)")
                     engine_label = "Groq Whisper" if transcribe_key else "로컬 AI"
                     status.update(
@@ -2011,6 +2373,7 @@ def main():
                         time_budget=transcribe_budget,
                         started_at=run_started,
                         prompt=whisper_prompt,
+                        **({"tag_models": True} if accurate_mode else {}),
                     )
             except AudioError:
                 transcript = ""
@@ -2033,7 +2396,17 @@ def main():
             transcript_label = "채팅만 (빠른 정리)"
         elif transcript:
             total_for_label = duration_sec or covered
-            if covered and total_for_label and covered < total_for_label * 0.9:
+            if accurate_mode:
+                peak_count = sum(1 for w in digest_windows if w.get("kind") == "peak")
+                transcript_label = f"정확 모드 · 오프닝 + 채팅 피크 {peak_count}곳 · {fmt_duration(covered)} 전사"
+                if reason == "time_budget":
+                    notice = f"실행 시간 한도에 가까워져, 여기까지 전사한 대본과 채팅 기록으로 {done_phrase}."
+                elif covered and total_for_label and covered < total_for_label * 0.9:
+                    notice = f"방송 전체 중 오프닝 토크와 채팅이 몰린 구간만 골라 전사한 정확 모드예요."
+                if "(turbo)" in transcript:
+                    turbo_note = "일부 구간은 whisper-large-v3-turbo 폴백 전사라 대본에 (turbo) 표시가 붙어 있어요."
+                    notice = f"{notice} {turbo_note}".strip()
+            elif covered and total_for_label and covered < total_for_label * 0.9:
                 transcript_label = f"음성 전사 {fmt_ts(covered)}분량 + 채팅"
                 if reason == "time_budget":
                     notice = f"실행 시간 한도에 가까워져, 여기까지 전사한 앞부분 대본과 채팅 기록으로 {done_phrase}."
@@ -2045,7 +2418,7 @@ def main():
                     notice = f"실행 시간 한도에 가까워져, 여기까지 모은 대본과 채팅 기록으로 {done_phrase}."
         else:
             transcript_label = "채팅만"
-            if mode in ("auto", "cafe_review"):
+            if mode in ("auto", "cafe_review", "auto_digest"):
                 if reason == "rate_limit":
                     notice = f"음성 전사 한도에 걸려서 채팅 기록만으로 {done_phrase}."
                 elif reason == "time_budget":
@@ -2060,6 +2433,16 @@ def main():
         transcript_note = (
             f"전사 범위: 약 {fmt_ts(covered)}까지" if transcript and covered else ""
         )
+        if accurate_mode and transcript:
+            model_bits = ["whisper-large-v3"]
+            if "(turbo)" in transcript:
+                model_bits.append("일부 (turbo) 폴백 포함")
+            if "(로컬 AI)" in transcript:
+                model_bits.append("일부 (로컬 AI) 폴백 포함")
+            transcript_note = (
+                f"전사 모델: {' · '.join(model_bits)} · 전사 범위 합계: 약 {fmt_ts(covered)} "
+                f"· 정확 모드(오프닝 + 채팅 피크)"
+            )
         if cafe_mode:
             status.update(
                 titles["summary"],
@@ -2073,6 +2456,19 @@ def main():
                 url=video_url,
             )
             prompt = build_cafe_review_prompt(meta, chat_text, transcript, tone_label, transcript_note)
+        elif accurate_mode:
+            status.update(
+                titles["summary"],
+                base_lines
+                + [
+                    f"• 채팅 {chat['total']:,}개",
+                    f"• {transcript_label}",
+                    "• AI가 정확 모드로 요약하고 있어요…",
+                ],
+                force=True,
+                url=video_url,
+            )
+            prompt = build_accurate_digest_prompt(meta, chat_text, transcript, transcript_note, digest_windows)
         else:
             status.update(
                 titles["summary"],
@@ -2102,11 +2498,16 @@ def main():
             if gemini_key:
                 summary, model_used = gemini_generate(prompt, gemini_key)
             if not summary and groq_key:
-                summary, model_used = groq_generate(prompt, groq_key)
+                summary, model_used = groq_generate(
+                    prompt, groq_key, system=GROQ_SYSTEM_ACCURATE if accurate_mode else None
+                )
             if not summary:
                 summary = fallback_summary(meta, chat)
                 model_used = "fallback"
             log(f"summary: model={model_used or 'none'} length={len(summary)}")
+            if accurate_mode:
+                audit = audit_accurate_summary(summary)
+                log(f"accurate audit: grounded={audit['grounded']}/{audit['bullets']}")
             summary = re.sub(r"^```[a-zA-Z]*\n", "", summary).rstrip()
             if summary.endswith("```"):
                 summary = summary[:-3].rstrip()
