@@ -1495,11 +1495,11 @@ class AccurateDigestTests(unittest.TestCase):
         self.assertIn("turbo", captured["notice"])
         self.assertIn("AI가 정확 모드로 요약하고 있어요…", "\n".join(captured.get("lines") or []))
 
-    def test_workflow_has_auto_digest_mode_and_accurate_env(self):
+    def test_workflow_has_auto_digest_mode_option(self):
         text = (ROOT / ".github" / "workflows" / "summarize.yml").read_text(encoding="utf-8")
         self.assertIn("- auto_digest", text)
-        self.assertIn("ACCURATE_HIGHLIGHT: ${{ inputs.mode == 'auto_digest' && '1' || '0' }}", text)
-        self.assertIn("AUTO_DIGEST_MAX_SECONDS", text)
+        self.assertIn("MODE: ${{ inputs.mode }}", text)
+        self.assertIn("DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}", text)
 
 
 if __name__ == "__main__":
