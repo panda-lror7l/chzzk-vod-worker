@@ -54,6 +54,11 @@ YTDLP_MODULE = "yt_dlp"
 # -S 가 1080p 에 가장 가까운 화질·mp4·m4a 를 먼저 고르고, 세로 영상(720x1280 등)도 그대로 잡는다.
 YTDLP_FORMAT = "bv*+ba/b"
 YTDLP_SORT = "res:1080,ext:mp4:m4a"
+# 아이폰 호환 H.264 변환 — h264·yuv420p 가 아니면 이 설정으로 바꾼다.
+H264_PRESET = "fast"
+H264_CRF = 23
+H264_PIX_FMT = "yuv420p"
+AAC_BITRATE = "128k"
 
 PLATFORMS = {
     "x": {
@@ -609,6 +614,173 @@ def quality_pixels(width, height):
     return h or w
 
 
+# ---------------------------------------------------------------- 아이폰 호환 H.264
+
+
+def probe_codecs(path, runner=subprocess.run):
+    """ffprobe 로 첫 비디오·오디오 스트림의 코덱·픽셀 포맷을 읽는다. 못 읽으면 None."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,codec_name,pix_fmt",
+        "-of",
+        "json",
+        path,
+    ]
+    try:
+        proc = runner(cmd, capture_output=True, timeout=60)
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    raw = getattr(proc, "stdout", b"") or b""
+    data = cut.parse_json(raw if isinstance(raw, bytes) else str(raw).encode("utf-8"))
+    streams = (data or {}).get("streams") or []
+    if not isinstance(streams, list):
+        return None
+    video = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), None)
+    if not video or not video.get("codec_name"):
+        return None
+    return {
+        "video": str(video.get("codec_name") or "").lower(),
+        "pix_fmt": str(video.get("pix_fmt") or "").lower(),
+        "audio": str((audio or {}).get("codec_name") or "").lower(),
+        "has_audio": bool(audio),
+    }
+
+
+def mp4_has_faststart(path):
+    """mp4 최상위 박스에서 moov 가 mdat 보다 앞에 있으면 True (이미 빨리 재생 가능).
+
+    읽지 못하거나 박스를 해석하지 못하면 True — 괜히 다시 쓰지 않는다.
+    """
+    try:
+        total = os.path.getsize(path)
+        with open(path, "rb") as f:
+            offset = 0
+            while offset + 8 <= total:
+                f.seek(offset)
+                head = f.read(8)
+                if len(head) < 8:
+                    break
+                size = int.from_bytes(head[:4], "big")
+                box = head[4:8]
+                if box == b"moov":
+                    return True
+                if box == b"mdat":
+                    return False
+                if size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = int.from_bytes(ext, "big")
+                elif size == 0:
+                    break
+                if size < 8:
+                    break
+                offset += size
+    except OSError:
+        return True
+    return True
+
+
+def build_h264_ffmpeg_command(src, dest, info):
+    """아이폰에서 바로 재생되도록 h264(yuv420p) + aac(mp4 faststart)로 바꾸는 ffmpeg 명령.
+
+    비디오가 이미 h264·yuv420p 면 재인코딩하지 않고 오디오만 바꿀 수 있게 copy 를 쓴다.
+    """
+    info = info or {}
+    video_ok = info.get("video") == "h264" and info.get("pix_fmt") == "yuv420p"
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src]
+    if video_ok:
+        cmd += ["-c:v", "copy"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", H264_PRESET, "-crf", str(H264_CRF), "-pix_fmt", H264_PIX_FMT]
+    if info.get("has_audio"):
+        if info.get("audio") == "aac":
+            cmd += ["-c:a", "copy"]
+        else:
+            cmd += ["-c:a", "aac", "-b:a", AAC_BITRATE]
+    cmd += ["-movflags", "+faststart", dest]
+    return cmd
+
+
+def ensure_iphone_h264(path, runner=subprocess.run):
+    """내려받은 영상을 아이폰 재생 호환(h264 + yuv420p + aac)으로 맞춘다.
+
+    · 이미 맞고 faststart 도 되어 있으면 그대로 둔다(action=kept)
+    · 코덱은 맞는데 moov 가 뒤에 있으면 재인코딩 없이 faststart 재포장(action=remuxed)
+    · 비디오는 맞는데 오디오만 다르면 비디오는 copy, 오디오만 aac 로(action=audio)
+    · 비디오가 h264 가 아니거나 pix_fmt 가 yuv420p 가 아니면 libx264 로 변환(action=transcoded)
+    · ffprobe 가 파일을 읽지 못하면 건드리지 않는다(action=probe_failed)
+    · 변환이 실패하면 원본을 그대로 두고 action=failed
+    """
+    info = probe_codecs(path, runner=runner)
+    if not info:
+        return {"action": "probe_failed"}
+    video_ok = info["video"] == "h264" and info["pix_fmt"] == "yuv420p"
+    audio_ok = (not info["has_audio"]) or info["audio"] == "aac"
+    result = {
+        "video": info["video"],
+        "pix_fmt": info["pix_fmt"],
+        "audio": info["audio"],
+    }
+    if video_ok and audio_ok:
+        if mp4_has_faststart(path):
+            return {**result, "action": "kept"}
+        return _run_h264_ffmpeg(path, {**info, "video": "h264", "pix_fmt": "yuv420p"}, runner=runner, remux_only=True, result=result)
+    if video_ok and not audio_ok:
+        return _run_h264_ffmpeg(path, info, runner=runner, result=result)
+    return _run_h264_ffmpeg(path, info, runner=runner, result=result)
+
+
+def _run_h264_ffmpeg(path, info, runner=subprocess.run, remux_only=False, result=None):
+    result = dict(result or {"video": info.get("video"), "pix_fmt": info.get("pix_fmt"), "audio": info.get("audio")})
+    tmp = path + ".h264.tmp.mp4"
+    if remux_only:
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", path, "-c", "copy", "-movflags", "+faststart", tmp]
+    else:
+        cmd = build_h264_ffmpeg_command(path, tmp, info)
+    try:
+        proc = runner(cmd, capture_output=True, timeout=3600)
+        code = getattr(proc, "returncode", 1)
+    except Exception as e:  # noqa: BLE001
+        proc = None
+        code = 1
+        result["error"] = type(e).__name__
+    if code == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+        os.replace(tmp, path)
+        if remux_only:
+            result["action"] = "remuxed"
+        elif info.get("video") == "h264" and info.get("pix_fmt") == "yuv420p":
+            result["action"] = "audio"
+        else:
+            result["action"] = "transcoded"
+        return result
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    except OSError:
+        pass
+    if remux_only:
+        # faststart 재포장만 실패했으면 원본 그대로 둔다.
+        result["action"] = "kept"
+        result["faststart_failed"] = True
+        return result
+    result["action"] = "failed"
+    try:
+        _, err_text = _proc_text(proc) if proc is not None else ("", "")
+        tail = " ".join([ln.strip() for ln in err_text.splitlines() if ln.strip()][-2:])
+        if tail:
+            result["error"] = tail[:200]
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
 def download_ytdlp(url, dest_dir, base_name, platform="", runner=subprocess.run, timeout=3600):
     """yt-dlp 로 1080p 이하 최고 화질 mp4 를 받아 (size, path, quality_height) 를 돌려준다."""
     template = os.path.join(dest_dir, base_name + ".%(ext)s")
@@ -987,6 +1159,7 @@ def run(
 
     results = []
     failures = []
+    h264_notes = []
     with tempfile.TemporaryDirectory(prefix=f"{platform}-video-") as workdir:
         downloaded = []
         for item in items:
@@ -998,12 +1171,25 @@ def run(
                     size, actual_path, height = download_ytdlp(source["url"], workdir, base, platform=platform, runner=runner)
                     source = dict(source)
                     source["height"] = height
-                    actual_name = os.path.basename(actual_path)
-                    downloaded.append((actual_name, actual_path, source, size))
+                    file_name = os.path.basename(actual_path)
+                    file_path = actual_path
                 else:
-                    dest = os.path.join(workdir, name)
-                    size = download_media(source, dest, downloader=downloader, runner=runner)
-                    downloaded.append((name, dest, source, size))
+                    file_name = name
+                    file_path = os.path.join(workdir, name)
+                    size = download_media(source, file_path, downloader=downloader, runner=runner)
+                note = {"name": file_name, **ensure_iphone_h264(file_path, runner=runner)}
+                h264_notes.append(note)
+                action = note.get("action")
+                if action == "failed":
+                    detail = f" ({note['error']})" if note.get("error") else ""
+                    raise SaveVideoError(f"아이폰용 H.264로 변환하지 못했어요{detail}")
+                if action in ("transcoded", "remuxed", "audio"):
+                    size = os.path.getsize(file_path)
+                    log(
+                        f"아이폰 H.264 {action} · {file_name} · "
+                        f"{note.get('video') or '?'}/{note.get('pix_fmt') or '?'}/{note.get('audio') or '없음'} · {fmt_size(size)}"
+                    )
+                downloaded.append((file_name, file_path, source, size))
                 log(f"내려받음 {name} · {quality_label(source) or '화질 ?'} · {fmt_size(size)} ({source['kind']})")
             except SaveVideoError as e:
                 failures.append(f"{name}: {e}")
@@ -1018,6 +1204,7 @@ def run(
                     {"name": name, "size": size, "quality": quality_label(source), "kind": source["kind"]}
                     for name, _, source, size in downloaded
                 ],
+                "h264": h264_notes,
                 "failures": failures,
             }
         if not downloaded:
@@ -1076,6 +1263,7 @@ def run(
         "folder_id": folder_id,
         "folder_link": folder_link,
         "results": results,
+        "h264": h264_notes,
     }
 
 

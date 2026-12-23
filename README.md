@@ -89,6 +89,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 - **`chzzk`** — `chzzk.naver.com/clips/<clipUID>`. 공개 클립 API `service/v1/play-info/clip/{clipUID}` 와 네이버 VOD 재생 정보로 최고 화질의 `video/mp4`(오디오 포함)를 먼저 고르고, 없으면 HLS 를 받습니다. 자동 이름은 `치지직 <채널> <제목>.mp4`.
 - **`youtube`** — `youtube.com/watch?v=…`, `youtu.be/…`, `youtube.com/shorts/…`, `m.youtube.com/…`. `yt-dlp` 로 1080p 에 가장 가까운 최고 화질을 골라 `mp4` 로 합칩니다(`res:1080,ext:mp4:m4a`, `--merge-output-format mp4 --remux-video mp4`). 유튜브가 봇 확인을 요구하면 그 사실을 DM 으로 알립니다. 자동 이름은 `<채널> <제목>.mp4`.
 - **`instagram`** — `instagram.com/reel/…`, `/reels/…`, `/p/…`. `yt-dlp` 로 릴스·게시물 영상을 받습니다. 인스타그램이 로그인 없이는 내려주지 않으면 그 사실을 DM 으로 알립니다. 자동 이름은 `인스타그램 <계정> <첫 줄 요약>.mp4`.
+- **아이폰 호환 H.264 자동 변환** — 내려받은 영상을 `ffprobe` 로 비디오·오디오 코덱과 `pix_fmt` 를 확인해, 이미 `h264` + `yuv420p` + `aac` 이면 재인코딩하지 않고 그대로 둡니다(moov 가 mdat 뒤에 있으면 재인코딩 없이 `+faststart` 로 재포장). 아니면 `ffmpeg -c:v libx264 -preset fast -crf 23 -pix_fmt yuv420p` 로 바꾸고 오디오는 `aac` 면 그대로 복사, 아니면 `aac 128k` 로 변환하며 `+faststart` 를 붙입니다. 바꾼 파일은 같은 이름으로 교체하고, `dry_run` 에서도 변환을 돌려 결과의 `h264[].action`(`kept` · `transcoded` · `remuxed` · `audio` · `probe_failed` · `failed`)으로 남깁니다.
 - 최상단(`root`)의 `folder` 폴더(비우면 플랫폼별 기본 폴더)를 찾거나 만들어 그 안에 올립니다. 계정 선택·용량 부족 시 예비 드라이브 폴백은 `cut.yml` 과 같습니다.
 - 완료·실패 DM에는 플랫폼명·파일명·화질·용량·드라이브 링크·폴더 링크·원본 링크가 들어갑니다.
 

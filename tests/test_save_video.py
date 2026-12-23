@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -956,3 +957,265 @@ class PlatformRunFlowTests(unittest.TestCase):
         self.assertIn("실패", err["embeds"][0]["title"])
         self.assertIn("유튜브", err["embeds"][0]["title"])
         self.assertIn("봇 확인", err["embeds"][0]["description"])
+
+
+# ---------------------------------------------------------------- 아이폰 호환 H.264
+
+
+def _mp4_box(name, payload=b""):
+    return (8 + len(payload)).to_bytes(4, "big") + name + payload
+
+
+def _faststart_mp4(non_faststart=False):
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00")
+    moov = _mp4_box(b"moov", b"m" * 16)
+    mdat = _mp4_box(b"mdat", b"d" * 64)
+    return ftyp + (mdat + moov if non_faststart else moov + mdat)
+
+
+def _ffprobe_json(codec="h264", pix_fmt="yuv420p", audio="aac", has_audio=True):
+    streams = [{"codec_type": "video", "codec_name": codec, "pix_fmt": pix_fmt}]
+    if has_audio:
+        streams.append({"codec_type": "audio", "codec_name": audio})
+    return json.dumps({"streams": streams}).encode()
+
+
+class IphoneH264Tests(unittest.TestCase):
+    def test_probe_codecs_reads_video_audio_and_pix_fmt(self):
+        seen = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("vp9", "yuv420p10le", "opus"), stderr=b"")
+
+        info = save_video.probe_codecs("a.mp4", runner=runner)
+        self.assertEqual(info, {"video": "vp9", "pix_fmt": "yuv420p10le", "audio": "opus", "has_audio": True})
+        self.assertEqual(seen[0][0], "ffprobe")
+        self.assertIn("-show_entries", seen[0])
+        self.assertIn("stream=codec_type,codec_name,pix_fmt", seen[0])
+
+        fail = lambda cmd, capture_output=True, timeout=None: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"bad")
+        self.assertIsNone(save_video.probe_codecs("a.mp4", runner=fail))
+        self.assertIsNone(save_video.probe_codecs("a.mp4", runner=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("ffprobe"))))
+
+    def test_keeps_h264_yuv420p_aac_with_faststart_without_reencoding(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            self.assertEqual(cmd[0], "ffprobe")
+            return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json(), stderr=b"")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(_faststart_mp4())
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+        self.assertEqual(out["action"], "kept")
+        self.assertEqual(len(calls), 1)  # ffprobe 한 번뿐 — ffmpeg 안 부름
+
+    def test_transcodes_vp9_opus_to_h264_aac(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("vp9", "yuv420p", "opus"), stderr=b"")
+            Path(cmd[-1]).write_bytes(b"converted")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(b"original-vp9")
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+            self.assertEqual(Path(path).read_bytes(), b"converted")
+            self.assertFalse(os.path.exists(path + ".h264.tmp.mp4"))
+        self.assertEqual(out["action"], "transcoded")
+        self.assertEqual(out["video"], "vp9")
+        ff = calls[1]
+        self.assertEqual(ff[0], "ffmpeg")
+        for flag, value in (("-c:v", "libx264"), ("-preset", "fast"), ("-crf", "23"), ("-pix_fmt", "yuv420p"), ("-c:a", "aac"), ("-b:a", "128k"), ("-movflags", "+faststart")):
+            self.assertIn(flag, ff)
+            self.assertEqual(ff[ff.index(flag) + 1], value)
+        self.assertIn("-y", ff)
+        self.assertIn("-i", ff)
+
+    def test_copies_aac_audio_when_video_needs_transcode(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("av1", "yuv420p", "aac"), stderr=b"")
+            Path(cmd[-1]).write_bytes(b"converted")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(b"original-av1")
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+        self.assertEqual(out["action"], "transcoded")
+        ff = calls[1]
+        self.assertEqual(ff[ff.index("-c:a") + 1], "copy")
+        self.assertNotIn("-b:a", ff)
+
+    def test_transcodes_when_pix_fmt_is_not_yuv420p(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("h264", "yuv444p", "aac"), stderr=b"")
+            Path(cmd[-1]).write_bytes(b"converted")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(b"original")
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+        self.assertEqual(out["action"], "transcoded")
+        ff = calls[1]
+        self.assertEqual(ff[ff.index("-c:v") + 1], "libx264")
+        self.assertEqual(ff[ff.index("-pix_fmt") + 1], "yuv420p")
+
+    def test_h264_yuv420p_with_non_aac_audio_copies_video_and_converts_audio(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("h264", "yuv420p", "opus"), stderr=b"")
+            Path(cmd[-1]).write_bytes(b"converted")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(b"original")
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+        self.assertEqual(out["action"], "audio")
+        ff = calls[1]
+        self.assertEqual(ff[ff.index("-c:v") + 1], "copy")
+        self.assertEqual(ff[ff.index("-c:a") + 1], "aac")
+        self.assertEqual(ff[ff.index("-b:a") + 1], "128k")
+        self.assertIn("+faststart", ff)
+
+    def test_remuxes_faststart_when_moov_is_after_mdat(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json(), stderr=b"")
+            Path(cmd[-1]).write_bytes(_faststart_mp4())
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(_faststart_mp4(non_faststart=True))
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+            self.assertEqual(Path(path).read_bytes(), _faststart_mp4())
+        self.assertEqual(out["action"], "remuxed")
+        ff = calls[1]
+        self.assertEqual(ff[0], "ffmpeg")
+        self.assertEqual(ff[ff.index("-c") + 1], "copy")
+        self.assertNotIn("libx264", ff)
+        self.assertIn("+faststart", ff)
+
+    def test_failed_transcode_keeps_original_and_reports_failed(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("vp9", "yuv420p", "opus"), stderr=b"")
+            Path(cmd[-1]).write_bytes(b"")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"Error: boom")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(b"original-vp9")
+            out = save_video.ensure_iphone_h264(path, runner=runner)
+            self.assertEqual(Path(path).read_bytes(), b"original-vp9")
+            self.assertFalse(os.path.exists(path + ".h264.tmp.mp4"))
+        self.assertEqual(out["action"], "failed")
+        self.assertEqual(out["error"], "Error: boom")
+
+    def test_unknown_bytes_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "v.mp4")
+            Path(path).write_bytes(b"not-a-video")
+            out = save_video.ensure_iphone_h264(path)
+            self.assertEqual(Path(path).read_bytes(), b"not-a-video")
+        self.assertEqual(out["action"], "probe_failed")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg 없음")
+    def test_real_ffmpeg_converts_vp9_opus_mp4_to_iphone_h264(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in.mp4")
+            gen = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=1:r=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                    "-c:v", "libvpx-vp9", "-b:v", "50k", "-c:a", "libopus", "-shortest", src,
+                ],
+                capture_output=True,
+            )
+            if gen.returncode != 0:
+                self.skipTest("이 환경 ffmpeg 에 vp9/opus 인코더가 없음")
+            before = save_video.probe_codecs(src)
+            self.assertEqual(before["video"], "vp9")
+            out = save_video.ensure_iphone_h264(src)
+            self.assertEqual(out["action"], "transcoded")
+            after = save_video.probe_codecs(src)
+            self.assertEqual(after["video"], "h264")
+            self.assertEqual(after["pix_fmt"], "yuv420p")
+            self.assertEqual(after["audio"], "aac")
+            self.assertTrue(save_video.mp4_has_faststart(src))
+
+    def test_run_dry_run_runs_h264_conversion_and_reports_it(self):
+        calls = []
+
+        def runner(cmd, capture_output=True, timeout=None):
+            calls.append(cmd)
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("vp9", "yuv420p", "opus"), stderr=b"")
+            Path(cmd[-1]).write_bytes(b"x" * 2048)
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(save_video, "fetch_tweet", return_value=sample_tweet()):
+            out = save_video.run(
+                {
+                    "URL": "https://x.com/b_seolgi_daze/status/2135026104419401751",
+                    "DRY_RUN": "1",
+                    "DISCORD_USER_ID": "940763046463291472",
+                    "DISCORD_BOT_TOKEN": "bot-token",
+                },
+                http=lambda *a, **k: (500, b"", {}),
+                downloader=lambda url, dest: Path(dest).write_bytes(b"v" * 1024) or 1024,
+                runner=runner,
+            )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["h264"][0]["action"], "transcoded")
+        self.assertEqual(out["downloaded"][0]["size"], 2048)
+        self.assertEqual([c[0] for c in calls], ["ffprobe", "ffmpeg"])
+
+    def test_run_reports_h264_failure_per_video(self):
+        def runner(cmd, capture_output=True, timeout=None):
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, stdout=_ffprobe_json("vp9", "yuv420p", "opus"), stderr=b"")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"encode error")
+
+        with mock.patch.object(save_video, "fetch_tweet", return_value=sample_tweet()):
+            out = save_video.run(
+                {
+                    "URL": "https://x.com/b_seolgi_daze/status/2135026104419401751",
+                    "DRY_RUN": "1",
+                    "DISCORD_USER_ID": "940763046463291472",
+                    "DISCORD_BOT_TOKEN": "bot-token",
+                },
+                http=lambda *a, **k: (500, b"", {}),
+                downloader=lambda url, dest: Path(dest).write_bytes(b"v" * 1024) or 1024,
+                runner=runner,
+            )
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["failures"][0].count("아이폰용 H.264"), 1)
