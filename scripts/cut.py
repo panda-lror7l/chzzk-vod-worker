@@ -1033,9 +1033,10 @@ def ensure_date_folder(access_token, member_folder_id, broadcast_date="", meta=N
     return ensure_folder(access_token, name=name, parent_id=member_folder_id, http=http)
 
 
-def upload_file_resumable(access_token, file_path, name, folder_id=None, http=http_request, chunk_size=UPLOAD_CHUNK, app_properties=None):
+def upload_file_resumable(access_token, file_path, name, folder_id=None, http=http_request, chunk_size=UPLOAD_CHUNK, app_properties=None, mime_type="video/mp4"):
     """Drive resumable upload. 파일을 조각내 올리고 {id,name,webViewLink,size,md5Checksum} 를 돌려준다."""
     size = os.path.getsize(file_path)
+    mime_type = str(mime_type or "video/mp4")
     metadata = {"name": name}
     if folder_id:
         metadata["parents"] = [folder_id]
@@ -1047,7 +1048,7 @@ def upload_file_resumable(access_token, file_path, name, folder_id=None, http=ht
         headers={
             "Authorization": "Bearer " + access_token,
             "Content-Type": "application/json; charset=UTF-8",
-            "X-Upload-Content-Type": "video/mp4",
+            "X-Upload-Content-Type": mime_type,
             "X-Upload-Content-Length": str(size),
             "Accept": "application/json",
         },
@@ -1074,7 +1075,7 @@ def upload_file_resumable(access_token, file_path, name, folder_id=None, http=ht
                 headers={
                     "Content-Range": f"bytes {offset}-{end}/{size}",
                     "Content-Length": str(len(chunk)),
-                    "Content-Type": "video/mp4",
+                    "Content-Type": mime_type,
                 },
                 data=chunk,
                 timeout=600,
