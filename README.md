@@ -8,7 +8,7 @@
   - `mode=auto`·`chat_only` 는 방송 요약을 보내고, `mode=cafe_review` 는 네이버 카페에 바로 붙여넣을 수 있는 후기 초안 `cafe_review_{videoNo}.txt` 를 파일로 첨부합니다.
 - **`cut.yml`** — 다시보기에서 **마지막 10분**과 클립을 1080p(가능한 최고 화질) `.mp4` 로 잘라 구글 드라이브에 올리고 디스코드 DM으로 파일명·링크·구간을 보냅니다. 같은 구간의 **리플레이 채팅**도 함께 내려받아 같은 멤버·날짜 폴더에 `<영상 파일명>_채팅.txt` 로 저장합니다. 개인 봇의 `/방종녹화` 와 클립 채널 이름 입력(직전 120초 자동 컷 · 이름+숫자 앞뒤 반반 자동 컷)이 부릅니다.
 - **`save-video.yml`** — X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질 `.mp4` 로 내려받아 구글 드라이브 최상단의 플랫폼별 폴더(기본 `X` / `치지직 클립` / `YouTube` / `Instagram`)에 올리고 디스코드 DM으로 플랫폼·파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
-- **`record-space.yml`** — X 스페이스의 라이브 오디오를 실시간으로 녹음해 `.m4a` 로 구글 드라이브 `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올리고, 시작·완료·실패를 디스코드 DM으로 알립니다. 개인 봇의 `/스페이스감시` 와 Bot-Hosting 실시간 감시기, 영상저장 채널의 `x.com/i/spaces/...` 링크가 부릅니다.
+- **`record-space.yml`** — X 스페이스의 라이브 오디오를 실시간으로 녹음해 `.m4a` 로 `tabilove.0907.bboong@gmail.com` 구글 드라이브의 `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올리고, 시작·완료·실패를 디스코드 DM으로 알립니다. 개인 봇의 `/스페이스감시` 와 Bot-Hosting 실시간 감시기, 영상저장 채널의 `x.com/i/spaces/...` 링크가 부릅니다.
 - **`compress-old-clips.yml`** — 매일 **04:00 KST** (`cron '0 19 * * *'`) 에 3일(기본 72시간) 이상 지난 치지직 클립을 찾아 재인코딩해 용량을 줄입니다 (아래 참고).
 
 Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
@@ -105,7 +105,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 
 - **인증 쿠키**: X 내부 API(`AudioSpaceById` · `live_video_stream/status`)는 로그인 쿠키가 필요합니다. `X_AUTH_TOKEN`(auth_token) · `X_CT0`(ct0) 는 GitHub Secrets 에만 두고, 스크립트는 0600 권한의 임시 Netscape `cookies.txt` 로만 써서 작업이 끝나면 바로 지웁니다(로그·저장소에 남기지 않음).
 - **녹음 방식**: X 내부 API로 메타·라이브 HLS 스트림을 찾고(cjmaxik/twspace-dl 흐름 — 실패하면 `yt-dlp` 폴백) `ffmpeg` 로 스페이스가 끝날 때까지 또는 `timeout_minutes` 상한까지 AAC `.m4a` 로 녹음합니다. 상한에 닿아도 그때까지 녹음한 파일을 마무리해 업로드합니다.
-- **드라이브**: `X 스페이스` 아래 멤버명(또는 호스트 핸들) 폴더 → KST `YYYY-MM-DD` 폴더에 올립니다. 계정 선택·용량 부족 시 예비 드라이브 폴백은 다른 워크플로와 같습니다.
+- **드라이브**: `X 스페이스` 아래 멤버명(또는 호스트 핸들) 폴더 → KST `YYYY-MM-DD` 폴더에 올립니다. X 스페이스 녹음은 **`tabilove.0907.bboong@gmail.com` 계정 전용**이라 `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` 만 사용합니다(다른 계정의 드라이브로 넘기지 않고, 토큰이 없거나 다른 계정이거나 용량이 부족하면 명확한 실패 DM 으로 멈춥니다).
 - **알림**: 녹음 시작(`🎙️ 스페이스 녹음 시작 · <멤버>`) · 완료(드라이브 파일·폴더 링크, 길이, 용량) · 실패(쿠키 미설정/만료, 이미 끝난 스페이스, ffmpeg 오류 등 한국어 이유)를 DM으로 보냅니다.
 - **지원 범위**: 지금 라이브 중인 스페이스만 녹음합니다. 이미 끝난 스페이스의 다시듣기(아카이브)는 지원하지 않습니다.
 
@@ -118,7 +118,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | `VOD_TRANSCRIPT_URL` / `VOD_TRANSCRIPT_SECRET` | `summarize.yml` 대본 저장 |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 데스크톱 OAuth 클라이언트 `s10-drive-sync` |
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | 기본 드라이브(`yongjiarc@gmail.com`) OAuth refresh token |
-| `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` | 예비 드라이브(`tabilove.0907.bboong@gmail.com`) OAuth refresh token |
+| `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` | `tabilove.0907.bboong@gmail.com` OAuth refresh token — `X 스페이스` 녹음 전용(다른 워크플로에서는 예비 드라이브) |
 | `X_AUTH_TOKEN` / `X_CT0` | `record-space.yml` — X 스페이스 인증 쿠키(`auth_token` · `ct0`) |
 
 ### 테스트

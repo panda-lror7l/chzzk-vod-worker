@@ -345,7 +345,7 @@ class PayloadTests(unittest.TestCase):
                 "member": "아라하시 타비",
                 "title": "저녁 수다",
                 "url": SPACE_URL,
-                "drive_email": "yongjiarc@gmail.com",
+                "drive_email": "tabilove.0907.bboong@gmail.com",
                 "folder": "X 스페이스 / 아라하시 타비 / 2026-12-23",
                 "folder_link": "https://drive.google.com/drive/folders/folder1",
                 "file": "아라하시 타비 2026-12-23 저녁 수다.m4a",
@@ -355,6 +355,8 @@ class PayloadTests(unittest.TestCase):
             }
         )["embeds"][0]
         self.assertEqual(done["title"], "🎙️ 스페이스 녹음 완료 · 아라하시 타비")
+        self.assertIn("tabilove.0907.bboong@gmail.com", done["description"])
+        self.assertNotIn("yongjiarc@gmail.com", done["description"])
         self.assertIn("https://drive.google.com/file/d/file1/view", done["description"])
         self.assertIn("https://drive.google.com/drive/folders/folder1", done["description"])
         self.assertIn("01:02:05", done["description"])
@@ -408,8 +410,10 @@ def drive_http(calls, folder_map=None, quota_primary_free=15 * 1024**3, upload_s
 
 
 class RunFlowTests(unittest.TestCase):
-    def _drive_kwargs(self, calls, quota_primary_free=15 * 1024**3):
+    def _drive_kwargs(self, calls, quota_primary_free=15 * 1024**3, refreshes=None):
         def token_getter(cid, sec, refresh, http=None):
+            if refreshes is not None:
+                refreshes.append(refresh)
             return "tok-main" if refresh == "r1" else "tok-backup"
 
         def quota_getter(token, http=None):
@@ -436,13 +440,14 @@ class RunFlowTests(unittest.TestCase):
     def test_run_direct_recording_uploads_to_member_date_folder_and_dms(self):
         http_calls = []
         dms = []
+        refreshes = []
         runner, runner_calls = self._runner()
         before = set(os.listdir(tempfile.gettempdir()))
         out = record_space.run(
             env_obj(),
             dm_sender=lambda token, uid, payload: dms.append({"token": token, "uid": uid, "payload": payload}) or True,
             runner=runner,
-            **self._drive_kwargs(http_calls),
+            **self._drive_kwargs(http_calls, refreshes=refreshes),
         )
         after = set(os.listdir(tempfile.gettempdir()))
         self.assertEqual([n for n in after - before if n.startswith("x-space-")], [])
@@ -451,13 +456,18 @@ class RunFlowTests(unittest.TestCase):
         self.assertEqual(out["member"], "아라하시 타비")
         self.assertEqual(out["title"], "저녁 수다 스페이스")
         self.assertEqual(out["folder"], "X 스페이스 / 아라하시 타비 / 2026-12-23")
-        self.assertEqual(out["drive_email"], "yongjiarc@gmail.com")
+        # X 스페이스는 tabilove.0907.bboong@gmail.com 전용 — yongjiarc 토큰(r1)은 아예 쓰지 않는다
+        self.assertEqual(out["drive_email"], "tabilove.0907.bboong@gmail.com")
+        self.assertEqual(refreshes, ["r2"])
         self.assertEqual(out["file_link"], "https://drive.google.com/file/d/file1/view")
         self.assertEqual(out["duration"], 3725)
         self.assertTrue(out["dm_sent"])
         self.assertEqual(len(dms), 2)
         self.assertEqual(dms[0]["payload"]["embeds"][0]["title"], "🎙️ 스페이스 녹음 시작 · 아라하시 타비")
         self.assertEqual(dms[1]["payload"]["embeds"][0]["title"], "🎙️ 스페이스 녹음 완료 · 아라하시 타비")
+        done_desc = dms[1]["payload"]["embeds"][0]["description"]
+        self.assertIn("tabilove.0907.bboong@gmail.com", done_desc)
+        self.assertNotIn("yongjiarc@gmail.com", done_desc)
         self.assertEqual(dms[1]["uid"], OWNER)
         blob = json.dumps(dms, ensure_ascii=False)
         self.assertNotIn(AUTH, blob)
@@ -510,17 +520,75 @@ class RunFlowTests(unittest.TestCase):
             record_space.run(env_obj(), http=fake_http, dm_sender=lambda *a: True, runner=self._runner()[0])
         self.assertEqual(str(ctx.exception), record_space.ERR_ENDED)
 
-    def test_run_uses_backup_drive_when_primary_is_full(self):
+    def test_run_uses_space_drive_even_when_primary_is_full_or_empty(self):
         http_calls = []
         dms = []
+        refreshes = []
         out = record_space.run(
             env_obj(),
             dm_sender=lambda *a: dms.append(a) or True,
             runner=self._runner()[0],
-            **self._drive_kwargs(http_calls, quota_primary_free=0),
+            **self._drive_kwargs(http_calls, quota_primary_free=0, refreshes=refreshes),
         )
         self.assertTrue(out["ok"])
         self.assertEqual(out["drive_email"], "tabilove.0907.bboong@gmail.com")
+        self.assertEqual(refreshes, ["r2"])
+
+    def test_run_missing_space_drive_token_fails_clearly_without_upload(self):
+        google_calls = []
+
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if "googleapis.com" in url or "google.com" in url:
+                google_calls.append(url)
+            if graphql_url() in url:
+                return 200, json.dumps(audio_space_json()).encode(), {}
+            if "live_video_stream/status/" in url:
+                return 200, json.dumps({"source": {"location": STREAM_URL}}).encode(), {}
+            return 500, b"", {}
+
+        with self.assertRaises(cut.CutError) as ctx:
+            record_space.run(
+                env_obj(GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP=""),
+                http=fake_http,
+                dm_sender=lambda *a: True,
+                runner=self._runner()[0],
+            )
+        self.assertIn("GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP", str(ctx.exception))
+        self.assertIn("tabilove.0907.bboong@gmail.com", str(ctx.exception))
+        self.assertEqual(google_calls, [], "드라이브에 아무 요청도 하지 않는다")
+
+    def test_run_wrong_space_drive_account_fails_clearly_without_upload(self):
+        http_calls = []
+        kwargs = self._drive_kwargs(http_calls)
+        kwargs["quota_getter"] = lambda token, http=None: {
+            "email": "yongjiarc@gmail.com",
+            "limit": 15 * 1024**3,
+            "usage": 0,
+            "free": 15 * 1024**3,
+        }
+        with self.assertRaises(cut.CutError) as ctx:
+            record_space.run(env_obj(), dm_sender=lambda *a: True, runner=self._runner()[0], **kwargs)
+        self.assertIn("tabilove.0907.bboong@gmail.com", str(ctx.exception))
+        self.assertFalse(any("uploadType=resumable" in c["url"] for c in http_calls), "yongjiarc 로 업로드하지 않는다")
+        self.assertFalse(any("/files?q=" in c["url"] for c in http_calls), "yongjiarc 에 폴더도 만들지 않는다")
+
+    def test_pick_space_drive_account_checks_quota(self):
+        ok = record_space.pick_space_drive_account(
+            env_obj(),
+            10 * 1024 * 1024,
+            token_getter=lambda cid, sec, refresh, http=None: "tok-backup" if refresh == "r2" else "tok-main",
+            quota_getter=lambda token, http=None: {"email": "tabilove.0907.bboong@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+        )
+        self.assertEqual(ok["email"], "tabilove.0907.bboong@gmail.com")
+        self.assertEqual(ok["kind"], "space")
+        with self.assertRaises(cut.CutError) as ctx:
+            record_space.pick_space_drive_account(
+                env_obj(),
+                10 * 1024 * 1024,
+                token_getter=lambda cid, sec, refresh, http=None: "tok-backup",
+                quota_getter=lambda token, http=None: {"email": "tabilove.0907.bboong@gmail.com", "limit": 15 * 1024**3, "usage": 15 * 1024**3 - 1024, "free": 1024},
+            )
+        self.assertIn("용량이 부족", str(ctx.exception))
 
     def test_run_falls_back_to_ytdlp_when_graphql_fails(self):
         http_calls = []
@@ -570,11 +638,12 @@ class RunFlowTests(unittest.TestCase):
             dm_sender=lambda *a: dms.append(a) or True,
             runner=self._runner(duration="60.0")[0],
             ytdlp_runner=ytdlp_runner,
-            token_getter=lambda cid, sec, refresh, http=None: "tok-main",
-            quota_getter=lambda token, http=None: {"email": "yongjiarc@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
+            token_getter=lambda cid, sec, refresh, http=None: "tok-backup" if refresh == "r2" else "tok-main",
+            quota_getter=lambda token, http=None: {"email": "tabilove.0907.bboong@gmail.com", "limit": 15 * 1024**3, "usage": 0, "free": 15 * 1024**3},
         )
         self.assertTrue(out["ok"])
         self.assertEqual(out["mode"], "ytdlp")
+        self.assertEqual(out["drive_email"], "tabilove.0907.bboong@gmail.com")
         self.assertEqual(out["title"], "yt-dlp 제목")
         self.assertEqual(out["member"], "@ArahashiTabi")
         self.assertEqual(len(ytdlp_calls), 2)

@@ -12,7 +12,8 @@ GitHub Actions `.github/workflows/record-space.yml` (workflow_dispatch) 에서 �
   DRY_RUN / --dry-run            쿠키·메타·스트림 확인만 하고 녹음·업로드·DM 은 건너뜀
   X_AUTH_TOKEN / X_CT0           X 계정의 인증 쿠키 (GitHub Secrets — 절대 로그·커밋하지 않는다)
   DISCORD_BOT_TOKEN / DISCORD_USER_ID  시작·완료·실패 DM
-  GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_DRIVE_REFRESH_TOKEN / _BACKUP
+  GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP
+  (X 스페이스 녹음은 tabilove.0907.bboong@gmail.com 드라이브에만 올린다 — 예비 토큰이 없으면 명확한 오류로 멈춘다)
 
 동작
   1. X 내부 GraphQL `AudioSpaceById` 로 메타(제목·상태·media_key)를 읽는다.
@@ -52,6 +53,8 @@ USER_AGENT = (
 )
 DRIVE_ROOT_FOLDER = "X 스페이스"
 DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/{folder_id}"
+# X 스페이스 녹음 전용 드라이브 — GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP 이 이 계정이어야 한다.
+SPACE_DRIVE_EMAIL = "tabilove.0907.bboong@gmail.com"
 DEFAULT_TIMEOUT_MINUTES = 345
 MAX_TIMEOUT_MINUTES = 345
 MIN_TIMEOUT_MINUTES = 1
@@ -662,6 +665,48 @@ def build_filename(member_label, date_str, title, space_id):
     return base[:160].strip(" .") + ".m4a"
 
 
+def pick_space_drive_account(
+    env_obj,
+    needed_bytes,
+    http=cut.http_request,
+    token_getter=None,
+    quota_getter=None,
+):
+    """X 스페이스 녹음 전용 드라이브(tabilove.0907.bboong@gmail.com)를 고른다.
+
+    yongjiarc 계정으로는 절대 넘기지 않는다 — 백업 토큰이 없거나, 다른 계정이거나,
+    남은 용량이 부족하면 CutError 로 멈춰 원인을 DM 으로 알린다.
+    """
+    token_getter = token_getter or cut.google_access_token
+    quota_getter = quota_getter or cut.drive_quota
+    refresh = str(env_obj.get("GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP") or "").strip()
+    if not refresh:
+        raise cut.CutError(
+            f"X 스페이스 전용 드라이브({SPACE_DRIVE_EMAIL}) 토큰이 없어요 — "
+            "GitHub Secrets 의 GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP 을 넣어 주세요."
+        )
+    client_id = str(env_obj.get("GOOGLE_CLIENT_ID") or "").strip()
+    client_secret = str(env_obj.get("GOOGLE_CLIENT_SECRET") or "").strip()
+    token = token_getter(client_id, client_secret, refresh, http=http)
+    if not token:
+        raise cut.CutError(f"X 스페이스 전용 드라이브({SPACE_DRIVE_EMAIL}) 토큰 발급에 실패했어요.")
+    quota = quota_getter(token, http=http)
+    if not quota:
+        raise cut.CutError(f"X 스페이스 전용 드라이브({SPACE_DRIVE_EMAIL}) 용량을 확인하지 못했어요.")
+    email = str(quota.get("email") or SPACE_DRIVE_EMAIL).strip()
+    if email.lower() != SPACE_DRIVE_EMAIL:
+        raise cut.CutError(
+            f"GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP 이 {SPACE_DRIVE_EMAIL} 계정이 아니에요 (지금 `{email}`) — "
+            "X 스페이스 전용 계정의 리프레시 토큰으로 바꿔 주세요."
+        )
+    if quota["free"] < needed_bytes + cut.QUOTA_MARGIN:
+        raise cut.CutError(
+            f"X 스페이스 전용 드라이브({email}) 남은 용량이 부족해요 — "
+            f"{quota['free'] // (1024 * 1024)}MB 남음 / 필요 {needed_bytes // (1024 * 1024)}MB"
+        )
+    return {"kind": "space", "email": email, "token": token, "quota": quota, "errors": []}
+
+
 def upload_to_drive(
     env_obj,
     file_path,
@@ -673,10 +718,10 @@ def upload_to_drive(
     token_getter=None,
     quota_getter=None,
 ):
-    """X 스페이스 / <멤버명 or handle> / YYYY-MM-DD 폴더에 m4a 를 올린다(기본→예비 드라이브 폴백)."""
+    """X 스페이스 / <멤버명 or handle> / YYYY-MM-DD 폴더에 m4a 를 올린다(tabilove.0907.bboong@gmail.com 전용)."""
     token_getter = token_getter or cut.google_access_token
     quota_getter = quota_getter or cut.drive_quota
-    account = cut.pick_drive_account(
+    account = pick_space_drive_account(
         env_obj, size_bytes, http=http, token_getter=token_getter, quota_getter=quota_getter
     )
     root_id = cut.ensure_folder(account["token"], name=DRIVE_ROOT_FOLDER, parent_id="root", http=http)
