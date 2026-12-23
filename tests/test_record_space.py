@@ -651,5 +651,32 @@ class RunFlowTests(unittest.TestCase):
         self.assertNotIn(STREAM_URL, json.dumps(ytdlp_calls, ensure_ascii=False))
 
 
+class EnsureYtdlpTests(unittest.TestCase):
+    def test_returns_true_when_ytdlp_present(self):
+        with mock.patch.object(record_space.shutil, "which", return_value="/usr/bin/yt-dlp"):
+            self.assertTrue(record_space.ensure_ytdlp({"YTDLP_AUTO_INSTALL": "1"}))
+
+    def test_skips_install_without_auto_flag(self):
+        with mock.patch.object(record_space.shutil, "which", return_value=None):
+            with mock.patch.object(record_space.subprocess, "run") as run_mock:
+                self.assertFalse(record_space.ensure_ytdlp({}))
+        run_mock.assert_not_called()
+
+    def test_installs_only_when_auto_flag_on(self):
+        proc = subprocess.CompletedProcess(["pip"], 0, stdout="", stderr="")
+        with mock.patch.object(record_space.shutil, "which", side_effect=[None, "/usr/local/bin/yt-dlp", "/usr/local/bin/yt-dlp"]):
+            with mock.patch.object(record_space.subprocess, "run", return_value=proc) as run_mock:
+                self.assertTrue(record_space.ensure_ytdlp({"YTDLP_AUTO_INSTALL": "1"}))
+        cmd = run_mock.call_args[0][0]
+        self.assertEqual(cmd[1:4], ["-m", "pip", "install"])
+        self.assertIn("yt-dlp", cmd)
+
+    def test_returns_false_when_install_fails(self):
+        proc = subprocess.CompletedProcess(["pip"], 1, stdout="", stderr="boom")
+        with mock.patch.object(record_space.shutil, "which", return_value=None):
+            with mock.patch.object(record_space.subprocess, "run", return_value=proc):
+                self.assertFalse(record_space.ensure_ytdlp({"YTDLP_AUTO_INSTALL": "true"}))
+
+
 if __name__ == "__main__":
     unittest.main()

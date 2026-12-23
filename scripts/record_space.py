@@ -10,6 +10,7 @@ GitHub Actions `.github/workflows/record-space.yml` (workflow_dispatch) 에서 �
   MEMBER_NAME / --member         멤버 이름 또는 @핸들 (드라이브 폴더·DM 표시용, 선택)
   TIMEOUT_MINUTES / --timeout-minutes  최대 녹음 시간(분, 최대 345 = 5시간 45분)
   DRY_RUN / --dry-run            쿠키·메타·스트림 확인만 하고 녹음·업로드·DM 은 건너뜀
+  YTDLP_AUTO_INSTALL=1           yt-dlp 폴백이 필요할 때만 없으면 pip 로 설치(정상 경로는 설치 안 함)
   X_AUTH_TOKEN / X_CT0           X 계정의 인증 쿠키 (GitHub Secrets — 절대 로그·커밋하지 않는다)
   DISCORD_BOT_TOKEN / DISCORD_USER_ID  시작·완료·실패 DM
   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP
@@ -411,6 +412,38 @@ def parse_timeout_minutes(value, default=DEFAULT_TIMEOUT_MINUTES):
 
 
 # ---------------------------------------------------------------- yt-dlp 폴백
+
+
+def ensure_ytdlp(env_obj=None, log_fn=None):
+    """yt-dlp 바이너리가 없을 때만 설치한다(폴백 경로 전용 — 정상 시작에는 부르지 않는다).
+
+    YTDLP_AUTO_INSTALL=1 일 때만 pip 설치를 시도한다(워크플로 record-space.yml 이 설정).
+    이미 설치돼 있으면 설치 없이 True.
+    """
+    if shutil.which("yt-dlp"):
+        return True
+    env_obj = env_obj if env_obj is not None else os.environ
+    if str(env_obj.get("YTDLP_AUTO_INSTALL") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    (log_fn or log)("yt-dlp 가 없어 폴백용으로 설치해요")
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "pip", "install",
+                "--quiet", "--disable-pip-version-check", "--no-input", "yt-dlp",
+            ],
+            capture_output=True,
+            timeout=300,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    if getattr(proc, "returncode", 1) != 0:
+        return False
+    if not shutil.which("yt-dlp"):
+        user_bin = os.path.join(os.path.expanduser("~"), ".local", "bin")
+        if os.path.isfile(os.path.join(user_bin, "yt-dlp")):
+            os.environ["PATH"] = user_bin + os.pathsep + os.environ.get("PATH", "")
+    return bool(shutil.which("yt-dlp"))
 
 
 def _proc_text(proc, stream="stderr"):
@@ -860,6 +893,7 @@ def run(
         except SpaceError as e:
             direct_error = e
         if meta is None:
+            ensure_ytdlp(env_obj)
             try:
                 info = probe_ytdlp_space(target["url"], cookie_path, runner=ytdlp_runner)
             except SpaceError:
@@ -926,6 +960,7 @@ def run(
                 duration = float(rec.get("duration") or 0)
             except SpaceError as direct_rec_error:
                 log("ffmpeg 직접 녹음 실패 — yt-dlp 폴백을 시도해요")
+                ensure_ytdlp(env_obj)
                 try:
                     record_with_ytdlp(target["url"], cookie_path, workdir, out_path, timeout_seconds, runner=ytdlp_runner)
                     duration = probe_duration(out_path, runner=runner)
