@@ -43,16 +43,45 @@ jobs:
     timeout-minutes: 359
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cached ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/ffmpeg-static
+          key: ffmpeg-static-n8.1-linux64-gpl-v1
       - name: Ensure ffmpeg
-        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-      - name: Ensure yt-dlp
-        run: python3 -m pip install --upgrade yt-dlp
+        run: |
+          set -euo pipefail
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            echo "preinstalled ffmpeg: $(ffmpeg -hide_banner -version | head -n 1)"
+            exit 0
+          fi
+          BIN="$HOME/.local/ffmpeg-static"
+          if [ ! -x "$BIN/ffmpeg" ] || [ ! -x "$BIN/ffprobe" ]; then
+            mkdir -p "$BIN"
+            URL="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz"
+            if curl -fsSL --retry 2 --retry-delay 2 "$URL" -o /tmp/ffmpeg-static.tar.xz; then
+              tar -xJf /tmp/ffmpeg-static.tar.xz -C "$BIN" --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' || true
+              rm -f /tmp/ffmpeg-static.tar.xz
+            fi
+            if [ -x "$BIN/ffmpeg" ] && [ -x "$BIN/ffprobe" ]; then
+              chmod +x "$BIN/ffmpeg" "$BIN/ffprobe"
+            else
+              echo "static ffmpeg 준비 실패 — apt 로 설치해요"
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends ffmpeg
+              exit 0
+            fi
+          fi
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/ffmpeg" -hide_banner -version | head -n 1
       - name: Record X Space to Drive
         env:
           SPACE_URL: ${{ inputs.space_url }}
           MEMBER_NAME: ${{ inputs.member }}
           DRY_RUN: ${{ inputs.dry_run }}
           TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          YTDLP_AUTO_INSTALL: "1"
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
           DISCORD_USER_ID: "940763046463291472"
