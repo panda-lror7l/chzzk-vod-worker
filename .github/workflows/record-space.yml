@@ -1,0 +1,66 @@
+name: record-space
+
+# X(트위터) 스페이스 실시간 녹음 — 개인 봇의 /스페이스감시 와 Bot-Hosting(tabi-presence) 감시기가 부른다.
+#   · X 내부 API(AudioSpaceById·live_video_stream) + ffmpeg 로 라이브 스페이스 오디오를 m4a 로 녹음한다(최대 345분).
+#   · 구글 드라이브 yongjiarc@gmail.com → 예비 tabilove.0907.bboong@gmail.com 순으로 용량을 보고
+#     `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올린다.
+#   · 시작·완료·실패를 지용님 디스코드 DM 으로 알린다.
+#   · X_AUTH_TOKEN · X_CT0 (X 계정의 auth_token · ct0 쿠키) 가 필요하다(없으면 한국어 실패 DM).
+
+on:
+  workflow_dispatch:
+    inputs:
+      space_url:
+        description: "X 스페이스 주소 또는 ID (https://x.com/i/spaces/...)"
+        required: true
+        type: string
+      member:
+        description: "멤버 이름 또는 X 핸들 (드라이브 폴더·DM 표시용, 선택)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "쿠키·메타·스트림 확인만 하고 녹음·업로드·DM 은 건너뛰기"
+        required: false
+        type: boolean
+        default: false
+      timeout_minutes:
+        description: "최대 녹음 시간(분, 1~345 — 기본 345 = 5시간 45분)"
+        required: false
+        type: string
+        default: "345"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: record-space-${{ inputs.space_url }}
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Ensure yt-dlp
+        run: python3 -m pip install --upgrade yt-dlp
+      - name: Record X Space to Drive
+        env:
+          SPACE_URL: ${{ inputs.space_url }}
+          MEMBER_NAME: ${{ inputs.member }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
+          X_CT0: ${{ secrets.X_CT0 }}
+          DISCORD_USER_ID: "940763046463291472"
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+        run: python3 scripts/record_space.py
+
+
