@@ -24,6 +24,7 @@ on:
           - auto
           - chat_only
           - cafe_review
+          - auto_digest
         default: auto
       tone:
         description: "카페 후기 말투 (mode=cafe_review)"
