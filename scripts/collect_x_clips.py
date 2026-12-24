@@ -616,78 +616,6 @@ def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_req
     return fresh, ""
 
 
-def probe_x(cookies, http=cut.http_request):
-    auth_token, ct0 = cookies
-    api = x_api_headers(auth_token, ct0)
-    page = x_txid.page_headers(auth_token, ct0)
-    api_html = dict(api)
-    api_html["accept"] = page["accept"]
-    targets = [
-        ("tesla-page", "https://x.com/tesla", "GET", page),
-        ("tesla-api", "https://x.com/tesla", "GET", api_html),
-        ("home-api", "https://x.com/", "GET", api_html),
-        ("twitter-com", "https://twitter.com/tesla", "GET", page),
-        (
-            "v1.1-search",
-            "https://x.com/i/api/1.1/search/tweets.json?q=%23tabiclip%20filter%3Avideos%20-filter%3Aretweets&count=20&result_type=recent&tweet_mode=extended",
-            "GET",
-            api,
-        ),
-        (
-            "v1.1-search-api-host",
-            "https://api.x.com/1.1/search/tweets.json?q=%23tabiclip%20filter%3Avideos%20-filter%3Aretweets&count=20&result_type=recent&tweet_mode=extended",
-            "GET",
-            api,
-        ),
-    ]
-    for name, url, method, headers in targets:
-        status, body, resp_headers = http(url, method=method, headers=headers, timeout=25)
-        snippet = re.sub(r"\s+", " ", body.decode("utf-8", "replace")[:180]).strip()
-        log(f"probe {name}: HTTP {status} · {len(body)}b · {snippet}")
-    import subprocess
-
-    ua = x_txid.USER_AGENT
-    cp = subprocess.run(
-        ["curl", "-sS", "-m", "25", "--http2", "-A", ua, "-H", "accept: text/html,application/xhtml+xml",
-         "-H", "accept-language: en-US,en;q=0.9", "-c", "/tmp/probe_cookies.txt",
-         "-b", f"auth_token={auth_token}; ct0={ct0}", "-o", "/tmp/probe_x.html", "-w", "%{http_code}",
-         "https://x.com/tesla"],
-        capture_output=True, text=True, timeout=40,
-    )
-    try:
-        html = open("/tmp/probe_x.html", encoding="utf-8", errors="replace").read(300)
-    except OSError:
-        html = ""
-    log(f"probe curl-cli: HTTP {cp.stdout.strip()} · {cp.stderr.strip()[:120]} · {re.sub(r'\s+', ' ', html)[:160]}")
-    pip = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--target", "/tmp/pylib", "curl_cffi"], capture_output=True, text=True, timeout=240)
-    log(f"probe pip curl_cffi: rc={pip.returncode} out={pip.stdout.strip()[-160:]} err={pip.stderr.strip()[-200:]}")
-    sys.path.insert(0, "/tmp/pylib")
-    try:
-        import libcurl_cffi_probe_placeholder  # noqa: F401
-    except Exception:
-        pass
-    try:
-        from curl_cffi import requests as creq  # type: ignore
-
-        for imp in ("chrome", "chrome124", "safari"):
-            try:
-                r = creq.get(
-                    "https://x.com/tesla",
-                    impersonate=imp,
-                    timeout=25,
-                    headers={"accept": "text/html,application/xhtml+xml", "accept-language": "en-US,en;q=0.9"},
-                    cookies={"auth_token": auth_token, "ct0": ct0},
-                )
-                text = r.text or ""
-                has_meta = "twitter-site-verification" in text
-                has_anim = "loading-x-anim" in text
-                log(f"probe curl_cffi[{imp}]: HTTP {r.status_code} · {len(text)}b · meta={has_meta} anim={has_anim} · {re.sub(r'\s+', ' ', text[:120])}")
-            except Exception as exc:  # noqa: BLE001
-                log(f"probe curl_cffi[{imp}] err: {type(exc).__name__}: {exc}")
-    except Exception as exc:  # noqa: BLE001
-        log(f"probe curl_cffi import err: {type(exc).__name__}: {exc}")
-
-
 def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     env_obj = os.environ if env_obj is None else env_obj
     auth_token = str(env_obj.get("X_AUTH_TOKEN") or "").strip()
@@ -709,9 +637,6 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     query_ids = [q for q in [str(env_obj.get("X_SEARCH_QUERY_ID") or "").strip()] if q] + SEARCH_QUERY_IDS
 
     only = [s.strip() for s in str(env_obj.get("MEMBERS") or "").split(",") if s.strip()]
-    if only == ["probe"]:
-        probe_x(cookies, http=http)
-        return None
     members = [m for m in MEMBERS if not only or m["id"] in only]
 
     txid_fn = None
