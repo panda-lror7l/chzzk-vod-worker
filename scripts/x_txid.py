@@ -175,8 +175,6 @@ def parse_anim_idx(text, headers):
     scripts = get_scripts_list(text)
     x_web_scripts = [url for url in scripts if "/x-web/" in url]
     if x_web_scripts:
-        if any(LOGGED_OUT_ENTRY_RE.search(url) for url in x_web_scripts):
-            raise XClIdError("X 로그아웃 웹 빌드가 내려왔어요")
         scripts = x_web_scripts
     direct = [x for x in scripts if INDICES_FILE_RE.search(x)]
     url = direct[0] if direct else _find_indices_url(scripts, headers)
@@ -385,6 +383,30 @@ def animation_key(vk_bytes, anim_idx, frame_rows):
     return calc_anim_key(frame_row, js_round(frame_time / 10) * 10 / 4096)
 
 
+def fetch_home_html(auth_token="", ct0="", timeout=25):
+    """X 첫 페이지 HTML. 로그인 세션으로 직접이 안 되면 공개 프록시로 받는다."""
+    problems = []
+    if auth_token and ct0:
+        try:
+            text = get_page_text(HOME_URL, page_headers(auth_token, ct0), timeout=timeout)
+            if "twitter-site-verification" in text:
+                return text
+            problems.append("direct: 키 없음")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"direct: {exc}")
+    encoded = urllib.parse.quote(HOME_URL, safe="")
+    proxies = [
+        f"https://api.allorigins.win/raw?url={encoded}",
+        f"https://api.codetabs.com/v1/proxy?quest={encoded}",
+    ]
+    for url in proxies:
+        status, text = _fetch(url, {"user-agent": USER_AGENT, "accept": "*/*"}, timeout=timeout)
+        if status == 200 and "twitter-site-verification" in text:
+            return text
+        problems.append(f"proxy HTTP {status}")
+    raise XClIdError("X 페이지를 불러오지 못했어요 (" + ", ".join(problems) + ")")
+
+
 class XClientTxId:
     def __init__(self, vk_bytes, anim_key):
         self.vk_bytes = vk_bytes
@@ -392,8 +414,11 @@ class XClientTxId:
 
     @classmethod
     def create(cls, auth_token, ct0, home_url=HOME_URL):
-        headers = page_headers(auth_token, ct0)
-        text = get_page_text(home_url, headers)
+        text = fetch_home_html(auth_token, ct0)
+        return cls.from_html(text, auth_token, ct0)
+
+    @classmethod
+    def from_html(cls, text, auth_token="", ct0=""):
         vk_bytes = parse_vk_bytes(text)
         anim_idx = parse_anim_idx(text, asset_headers(auth_token, ct0))
         anim_key = animation_key(vk_bytes, anim_idx, parse_anim_arr(text, vk_bytes))
