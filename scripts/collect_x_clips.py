@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import cut
+import x_txid
 
 X_GRAPHQL_BASE = "https://x.com/i/api/graphql"
 # X 웹 클라이언트 공개 OAuth2 Bearer (비밀 아님 — 앱 토큰이 아니라 공개 클라이언트 상수)
@@ -206,7 +207,26 @@ def graphql_error(data):
     return ""
 
 
-def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, timeout=30):
+def make_txid_provider(cookies, log_fn=log):
+    auth_token, ct0 = cookies
+    state = {"gen": None, "broken": False}
+
+    def provider(method, path, fresh=False):
+        if state["broken"]:
+            return ""
+        try:
+            if state["gen"] is None or fresh:
+                state["gen"] = x_txid.XClientTxId.create(auth_token, ct0)
+            return state["gen"].calc(method, path)
+        except Exception as exc:  # noqa: BLE001
+            log_fn(f"x-client-transaction-id 준비 실패: {type(exc).__name__}: {exc}")
+            state["broken"] = True
+            return ""
+
+    return provider
+
+
+def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, timeout=30, txid_fn=None):
     """SearchTimeline 한 페이지 -> (data, 다음 커서)."""
     auth_token, ct0 = cookies
     ids = list(query_ids or []) or [env("X_SEARCH_QUERY_ID")] + SEARCH_QUERY_IDS
@@ -215,28 +235,41 @@ def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, t
     last_status = 0
     for query_id in ids:
         url = build_search_url(query, cursor, query_id=query_id)
-        status, body, _headers = http(url, method="GET", headers=x_api_headers(auth_token, ct0), timeout=timeout)
-        last_status = status
-        if status in (401, 403):
-            raise CookieError(ERR_AUTH)
-        if status == 429:
-            raise SearchError("X 요청 한도(429)", status=429, rate_limited=True)
-        data = cut.parse_json(body) if body else None
-        if status == 200 and isinstance(data, dict):
-            message = graphql_error(data)
-            low = message.lower()
-            if message and ("authorized" in low or "authenticated" in low or "csrf" in low):
+        path = urllib.parse.urlsplit(url).path
+        data = None
+        for attempt in (0, 1):
+            headers = x_api_headers(auth_token, ct0)
+            if txid_fn is not None:
+                txid = txid_fn("GET", path, attempt > 0)
+                if txid:
+                    headers["x-client-transaction-id"] = txid
+            status, body, _headers = http(url, method="GET", headers=headers, timeout=timeout)
+            last_status = status
+            if status in (401, 403):
                 raise CookieError(ERR_AUTH)
-            if "search_by_raw_query" in (data.get("data") or {}) or not message:
-                return data, find_bottom_cursor(data)
-            last_error = message
-            continue
-        data_message = graphql_error(data) if isinstance(data, dict) else ""
-        snippet = ""
-        if not data_message and body:
-            snippet = re.sub(r"\s+", " ", body.decode("utf-8", "replace")[:160]).strip()
-        last_error = data_message or snippet or f"HTTP {status}"
+            if status == 429:
+                raise SearchError("X 요청 한도(429)", status=429, rate_limited=True)
+            data = cut.parse_json(body) if body else None
+            if status == 200 and isinstance(data, dict):
+                message = graphql_error(data)
+                low = message.lower()
+                if message and ("authorized" in low or "authenticated" in low or "csrf" in low):
+                    raise CookieError(ERR_AUTH)
+                if "search_by_raw_query" in (data.get("data") or {}) or not message:
+                    return data, find_bottom_cursor(data)
+                last_error = message
+                break
+            data_message = graphql_error(data) if isinstance(data, dict) else ""
+            snippet = ""
+            if not data_message and body:
+                snippet = re.sub(r"\s+", " ", body.decode("utf-8", "replace")[:160]).strip()
+            last_error = data_message or snippet or f"HTTP {status}"
+            if status == 404 and txid_fn is not None and attempt == 0:
+                continue
+            break
         if status in (400, 404):
+            continue
+        if status == 200 and isinstance(data, dict):
             continue
         break
     raise SearchError(f"검색 실패 (HTTP {last_status}: {last_error or '빈 응답'})", status=last_status)
@@ -539,7 +572,7 @@ def summarize(members, clips, now, retention_days, errors):
 
 
 def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_request,
-                   sleep_fn=time.sleep, jitter=(1.2, 2.4), query_ids=None):
+                   sleep_fn=time.sleep, jitter=(1.2, 2.4), query_ids=None, txid_fn=None):
     """멤버 한 명의 클립을 검색한다 -> (clips, error_message)."""
     query = build_search_query(member)
     cursor = None
@@ -552,12 +585,12 @@ def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_req
             if delay:
                 sleep_fn(delay)
         try:
-            data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids)
+            data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids, txid_fn=txid_fn)
         except SearchError as e:
             if e.rate_limited and pages == 0:
                 sleep_fn(45)
                 try:
-                    data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids)
+                    data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids, txid_fn=txid_fn)
                 except SearchError as e2:
                     return fresh, str(e2)
             elif pages == 0:
@@ -606,6 +639,14 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     only = [s.strip() for s in str(env_obj.get("MEMBERS") or "").split(",") if s.strip()]
     members = [m for m in MEMBERS if not only or m["id"] in only]
 
+    txid_fn = None
+    txid_off = str(env_obj.get("TXID_DISABLED") or "").strip().lower() in ("1", "true", "yes")
+    if not txid_off and http is cut.http_request:
+        log("x-client-transaction-id 준비 중")
+        txid_fn = make_txid_provider(cookies)
+        if txid_fn("GET", "/i/api/graphql", False):
+            log("x-client-transaction-id 준비 완료")
+
     prev_clips = load_prev_clips(prev_path)
     cutoff = (now - timedelta(days=retention_days)).strftime("%Y-%m-%d")
     prev_kept = [c for c in prev_clips if isinstance(c, dict) and str(c.get("date") or "") >= cutoff]
@@ -619,7 +660,7 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
         log(f"{member['name']} ({member['tag']}) 검색")
         fresh, error = collect_member(
             member, cookies, known_ids, now, max_pages, http=http, sleep_fn=sleep_fn,
-            jitter=(jitter_min, jitter_max), query_ids=query_ids,
+            jitter=(jitter_min, jitter_max), query_ids=query_ids, txid_fn=txid_fn,
         )
         new_count = len({c["id"] for c in fresh} - known_ids)
         log(f"  -> {len(fresh)}건 (새 클립 {new_count}건)")
