@@ -10,6 +10,7 @@
 - **`save-video.yml`** — X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질 `.mp4` 로 내려받아 구글 드라이브 최상단의 플랫폼별 폴더(기본 `X` / `치지직 클립` / `YouTube` / `Instagram`)에 올리고 디스코드 DM으로 플랫폼·파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
 - **`record-space.yml`** — X 스페이스의 라이브 오디오를 실시간으로 녹음해 `.m4a` 로 `tabilove.0907.bboong@gmail.com` 구글 드라이브의 `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올리고, 시작·완료·실패를 디스코드 DM으로 알립니다. 개인 봇의 `/스페이스감시` 와 Bot-Hosting 실시간 감시기, 영상저장 채널의 `x.com/i/spaces/...` 링크가 부릅니다.
 - **`compress-old-clips.yml`** — 매일 **04:00 KST** (`cron '0 19 * * *'`) 에 3일(기본 72시간) 이상 지난 치지직 클립을 찾아 재인코딩해 용량을 줄입니다 (아래 참고).
+- **`collect-x-clips.yml`** — 매일 **07:00 KST** (`cron '0 22 * * *'`) 에 멤버별 X 클립 해시태그를 검색해 클립 메타데이터만 모으고 `x-clips-data` 브랜치의 `clips.json` 으로 저장합니다. 영상 파일은 내려받지 않으며, `x-clips` 사이트(`https://panda-lror7l.github.io/x-clips/`)가 이 파일을 읽어 보여 줍니다. Actions 탭에서 `retention_days`·`max_pages`·`members` 를 바꿔 수동 실행할 수도 있습니다.
 
 Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 
@@ -119,7 +120,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 데스크톱 OAuth 클라이언트 `s10-drive-sync` |
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | 기본 드라이브(`yongjiarc@gmail.com`) OAuth refresh token |
 | `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` | `tabilove.0907.bboong@gmail.com` OAuth refresh token — `X 스페이스` 녹음 전용(다른 워크플로에서는 예비 드라이브) |
-| `X_AUTH_TOKEN` / `X_CT0` | `record-space.yml` — X 스페이스 인증 쿠키(`auth_token` · `ct0`) |
+| `X_AUTH_TOKEN` / `X_CT0` | `record-space.yml`·`collect-x-clips.yml` — X 인증 쿠키(`auth_token` · `ct0`) |
 
 ### 테스트
 
