@@ -41,7 +41,7 @@ jobs:
         with:
           ref: main
 
-      - name: Load previous clips
+      - name: Load previous data
         run: |
           set -euo pipefail
           mkdir -p /tmp/x-clips-out
@@ -51,6 +51,11 @@ jobs:
             else
               rm -f /tmp/x-clips-prev.json
               echo "이전 clips.json 없음"
+            fi
+            if git show origin/x-clips-data:x-clips-txid.json > /tmp/x-clips-txid.json 2>/dev/null; then
+              echo "이전 txid 캐시 불러옴"
+            else
+              rm -f /tmp/x-clips-txid.json
             fi
           else
             echo "x-clips-data 브랜치 없음 — 처음부터 모읍니다"
@@ -62,6 +67,8 @@ jobs:
           X_CT0: ${{ secrets.X_CT0 }}
           PREV_CLIPS_PATH: /tmp/x-clips-prev.json
           OUT_CLIPS_PATH: /tmp/x-clips-out/clips.json
+          TXID_STATE_PATH: /tmp/x-clips-txid.json
+          TXID_OUT_PATH: /tmp/x-clips-out/x-clips-txid.json
           RETENTION_DAYS: ${{ inputs.retention_days || '30' }}
           MAX_PAGES: ${{ inputs.max_pages || '4' }}
           MEMBERS: ${{ inputs.members || '' }}
@@ -81,7 +88,11 @@ jobs:
               git rm -rf --cached . >/dev/null 2>&1 || true
             fi
             cp /tmp/x-clips-out/clips.json clips.json
+            if [ -f /tmp/x-clips-out/x-clips-txid.json ]; then
+              cp /tmp/x-clips-out/x-clips-txid.json x-clips-txid.json
+            fi
             git add -f clips.json
+            if [ -f x-clips-txid.json ]; then git add -f x-clips-txid.json; fi
             if git diff --cached --quiet; then
               echo "변경 없음 — 푸시하지 않습니다"
               exit 0
