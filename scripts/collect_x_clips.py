@@ -566,6 +566,18 @@ def load_prev_clips(path):
     return []
 
 
+def normalize_clip(clip):
+    """저장된 클립의 HTML 엔티티(예전 수집분 포함)를 되돌린다."""
+    if not isinstance(clip, dict):
+        return clip
+    for key in ("text", "name"):
+        value = clip.get(key)
+        if isinstance(value, str) and "&" in value:
+            clip = dict(clip)
+            clip[key] = html_lib.unescape(value)
+    return clip
+
+
 def merge_clips(prev, fresh, now, retention_days):
     by_id = {}
     for clip in list(prev or []) + list(fresh or []):
@@ -574,7 +586,7 @@ def merge_clips(prev, fresh, now, retention_days):
         clip_id = str(clip.get("id") or "").strip()
         if not clip_id.isdigit() or not clip.get("date") or not clip.get("member"):
             continue
-        by_id[clip_id] = clip
+        by_id[clip_id] = normalize_clip(clip)
     cutoff = (now - timedelta(days=max(1, int(retention_days)))).strftime("%Y-%m-%d")
     merged = [c for c in by_id.values() if str(c.get("date") or "") >= cutoff]
     merged.sort(key=lambda c: (int(c.get("t") or 0), int(c.get("id") or 0)), reverse=True)
@@ -646,6 +658,9 @@ def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_req
         pages += 1
         page_clips = parse_search_page(data, member)
         if not page_clips:
+            raw_entries = len(list(iter_tweet_entries(data)))
+            message = graphql_error(data)
+            log(f"  (빈 페이지 — 원본 항목 {raw_entries}개{', 오류: ' + message if message else ''})")
             # 이 페이지에 트윗이 없으면 더 내려가도 의미 없다
             break
         hit_known = False

@@ -392,6 +392,18 @@ class MergeTests(unittest.TestCase):
         merged = cx.merge_clips([{"id": "x"}, None, {"id": "5", "member": "tabi", "date": "2026-12-24", "t": 1}], [], NOW, 30)
         self.assertEqual(len(merged), 1)
 
+    def test_merge_normalizes_escaped_entities(self):
+        prev = [
+            {
+                "id": "1", "member": "tabi", "date": "2026-12-24", "t": 1000,
+                "text": "&#39;hi&#39; &amp; bye", "name": "A &amp; B",
+            }
+        ]
+        merged = cx.merge_clips(prev, [], NOW, 30)
+        self.assertEqual(merged[0]["text"], "'hi' & bye")
+        self.assertEqual(merged[0]["name"], "A & B")
+        self.assertEqual(prev[0]["text"], "&#39;hi&#39; &amp; bye")
+
     def test_summarize(self):
         clips = [self.clip("1", "2026-12-24", 1000), self.clip("2", "2026-12-25", 2000)]
         doc = cx.summarize([TABI], clips, NOW, 30, [])
