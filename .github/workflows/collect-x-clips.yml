@@ -1,0 +1,97 @@
+name: collect-x-clips
+
+# 멤버별 X 클립 해시태그를 검색해 x-clips-data 브랜치의 clips.json 으로 모읍니다.
+# 매일 07:00 KST (22:00 UTC) 자동 실행되고, Actions 탭에서 수동 실행(workflow_dispatch)도 됩니다.
+
+on:
+  schedule:
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+    inputs:
+      retention_days:
+        description: "보관 일수 (기본 30)"
+        required: false
+        type: string
+        default: "30"
+      max_pages:
+        description: "멤버당 최대 검색 페이지 (기본 4, 페이지당 20건)"
+        required: false
+        type: string
+        default: "4"
+      members:
+        description: "특정 멤버 id 만 수집 (쉼표 구분, 비우면 15명 전부)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect-x-clips
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Load previous clips
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/x-clips-out
+          if git fetch origin x-clips-data --depth=1 2>/dev/null; then
+            if git show origin/x-clips-data:clips.json > /tmp/x-clips-prev.json 2>/dev/null; then
+              echo "이전 clips.json 불러옴 ($(wc -c < /tmp/x-clips-prev.json) bytes)"
+            else
+              rm -f /tmp/x-clips-prev.json
+              echo "이전 clips.json 없음"
+            fi
+          else
+            echo "x-clips-data 브랜치 없음 — 처음부터 모읍니다"
+          fi
+
+      - name: Collect X clips
+        env:
+          X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
+          X_CT0: ${{ secrets.X_CT0 }}
+          PREV_CLIPS_PATH: /tmp/x-clips-prev.json
+          OUT_CLIPS_PATH: /tmp/x-clips-out/clips.json
+          RETENTION_DAYS: ${{ inputs.retention_days || '30' }}
+          MAX_PAGES: ${{ inputs.max_pages || '4' }}
+          MEMBERS: ${{ inputs.members || '' }}
+        run: python3 scripts/collect_x_clips.py
+
+      - name: Publish clips.json
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            if git fetch origin x-clips-data --depth=1 2>/dev/null; then
+              git checkout -B x-clips-data
+              git reset --hard origin/x-clips-data
+            else
+              git checkout --orphan x-clips-data
+              git rm -rf --cached . >/dev/null 2>&1 || true
+            fi
+            cp /tmp/x-clips-out/clips.json clips.json
+            git add -f clips.json
+            if git diff --cached --quiet; then
+              echo "변경 없음 — 푸시하지 않습니다"
+              exit 0
+            fi
+            git commit -q -m "chore: x clips $(TZ=Asia/Seoul date +'%Y-%m-%d %H:%M KST')"
+            if git push origin HEAD:x-clips-data; then
+              echo "x-clips-data 브랜치에 반영 완료"
+              exit 0
+            fi
+            echo "푸시 충돌 — 다시 시도합니다 ($attempt/3)"
+            sleep 5
+          done
+          exit 1
