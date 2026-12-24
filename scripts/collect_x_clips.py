@@ -23,6 +23,7 @@ import re
 import sys
 import time
 import urllib.parse
+import html as html_lib
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -114,6 +115,7 @@ ERR_AUTH = "X 쿠키가 만료됐거나 맞지 않아요 — X_AUTH_TOKEN · X_C
 
 MAX_TEXT_LEN = 400
 RATE_LIMIT_WAITS = (60, 90)
+BACKFILL_MIN_CLIPS = 60
 
 
 class CookieError(Exception):
@@ -400,7 +402,7 @@ def tweet_author(result):
     legacy = user.get("legacy") or {}
     core = user.get("core") or {}
     handle = str(legacy.get("screen_name") or core.get("screen_name") or "").strip()
-    name = str(legacy.get("name") or core.get("name") or "").strip()
+    name = html_lib.unescape(str(legacy.get("name") or core.get("name") or "").strip())
     avatar = str(
         legacy.get("profile_image_url_https")
         or core.get("profile_image_url_https")
@@ -413,6 +415,7 @@ def tweet_author(result):
 def tweet_text(result, legacy):
     note = _get(result, "note_tweet.note_tweet_results.result.text")
     text = str(note or legacy.get("full_text") or legacy.get("text") or "").strip()
+    text = html_lib.unescape(text)
     text = re.sub(r"https://t\.co/\w+", "", text).strip()
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -606,7 +609,8 @@ def summarize(members, clips, now, retention_days, errors):
 
 
 def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_request,
-                   sleep_fn=time.sleep, jitter=(1.2, 2.4), query_ids=None, txid_fn=None):
+                   sleep_fn=time.sleep, jitter=(1.2, 2.4), query_ids=None, txid_fn=None,
+                   backfill=False, cutoff_date=""):
     """멤버 한 명의 클립을 검색한다 -> (clips, error_message)."""
     query = build_search_query(member)
     cursor = None
@@ -649,7 +653,10 @@ def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_req
             if clip["id"] in known_ids:
                 hit_known = True
             fresh.append(clip)
-        if hit_known:
+        oldest_date = min(str(c.get("date") or "") for c in page_clips)
+        if hit_known and not backfill:
+            break
+        if cutoff_date and oldest_date and oldest_date < cutoff_date:
             break
         if not next_cursor or next_cursor in seen_cursors:
             break
@@ -696,16 +703,21 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     cutoff = (now - timedelta(days=retention_days)).strftime("%Y-%m-%d")
     prev_kept = [c for c in prev_clips if isinstance(c, dict) and str(c.get("date") or "") >= cutoff]
     known_ids = {str(c.get("id")) for c in prev_kept if c.get("id")}
+    prev_by_member = {}
+    for clip in prev_kept:
+        prev_by_member[clip.get("member")] = prev_by_member.get(clip.get("member"), 0) + 1
 
     all_fresh = []
     errors = []
     for index, member in enumerate(members):
         if index > 0:
             sleep_fn(random.uniform(jitter_min, jitter_max))
-        log(f"{member['name']} ({member['tag']}) 검색")
+        backfill = prev_by_member.get(member["id"], 0) < BACKFILL_MIN_CLIPS
+        log(f"{member['name']} ({member['tag']}) 검색" + (" · 채워넣기" if backfill else ""))
         fresh, error = collect_member(
             member, cookies, known_ids, now, max_pages, http=http, sleep_fn=sleep_fn,
             jitter=(jitter_min, jitter_max), query_ids=query_ids, txid_fn=txid_fn,
+            backfill=backfill, cutoff_date=cutoff,
         )
         new_count = len({c["id"] for c in fresh} - known_ids)
         log(f"  -> {len(fresh)}건 (새 클립 {new_count}건)")

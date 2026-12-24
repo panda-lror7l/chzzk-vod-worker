@@ -320,6 +320,34 @@ class CollectMemberTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(error, "")
 
+    def test_backfill_continues_past_known_tweets(self):
+        page1 = search_json([tweet_result(tweet_id="3001")], "P2")
+        page2 = search_json([tweet_result(tweet_id="2900")], "P3")
+        seen = []
+        clips, error = cx.collect_member(
+            TABI, (AUTH, CT0), {"3001"}, NOW, 2, http=http_from_pages([page1, page2], seen),
+            sleep_fn=lambda s: None, jitter=(0, 0), query_ids=["Q"], backfill=True, cutoff_date="2026-11-25",
+        )
+        self.assertEqual(len(seen), 2)
+        self.assertEqual([c["id"] for c in clips], ["3001", "2900"])
+        self.assertEqual(error, "")
+
+    def test_backfill_stops_at_retention_cutoff(self):
+        old_tweet = tweet_result(tweet_id="1000", created_at="Mon Nov 02 00:00:00 +0000 2026")
+        page1 = search_json([tweet_result(tweet_id="3001")], "P2")
+        page2 = search_json([old_tweet], "P3")
+        seen = []
+        cx.collect_member(
+            TABI, (AUTH, CT0), set(), NOW, 4, http=http_from_pages([page1, page2], seen),
+            sleep_fn=lambda s: None, jitter=(0, 0), query_ids=["Q"], backfill=True, cutoff_date="2026-11-25",
+        )
+        self.assertEqual(len(seen), 2)
+
+    def test_text_entities_are_unescaped(self):
+        tr = tweet_result(text="#tabiclip &#39;아아아&#39; &amp; &lt;게임&gt;")
+        clip = cx.parse_tweet("tweet-2001", tr, TABI)
+        self.assertEqual(clip["text"], "#tabiclip '아아아' & <게임>")
+
     def test_rate_limit_on_first_page_retries_once_then_errors(self):
         calls = {"n": 0}
 
