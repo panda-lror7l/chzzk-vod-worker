@@ -208,21 +208,54 @@ def graphql_error(data):
     return ""
 
 
-def make_txid_provider(cookies, log_fn=log):
-    auth_token, ct0 = cookies
-    state = {"gen": None, "broken": False}
+def load_txid_state(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
-    def provider(method, path, fresh=False):
+
+def save_txid_state(path, gen):
+    if not path or gen is None:
+        return
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(gen.to_state(), f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError as exc:
+        log(f"txid 상태 저장 실패: {exc}")
+
+
+def make_txid_provider(cookies, log_fn=log, prev_state=None, out_path=""):
+    auth_token, ct0 = cookies
+    state = {
+        "gen": x_txid.XClientTxId.from_state(prev_state),
+        "broken": False,
+    }
+
+    def refresh():
         if state["broken"]:
-            return ""
+            return
         try:
-            if state["gen"] is None or fresh:
-                state["gen"] = x_txid.XClientTxId.create(auth_token, ct0)
-            return state["gen"].calc(method, path)
+            gen = x_txid.XClientTxId.create(auth_token, ct0)
+            state["gen"] = gen
+            save_txid_state(out_path, gen)
+            log_fn("x-client-transaction-id 새로 준비")
         except Exception as exc:  # noqa: BLE001
             log_fn(f"x-client-transaction-id 준비 실패: {type(exc).__name__}: {exc}")
             state["broken"] = True
+
+    def provider(method, path, fresh=False):
+        if state["gen"] is None or fresh:
+            refresh()
+        if state["gen"] is None:
             return ""
+        return state["gen"].calc(method, path)
 
     return provider
 
@@ -651,10 +684,13 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     txid_fn = None
     txid_off = str(env_obj.get("TXID_DISABLED") or "").strip().lower() in ("1", "true", "yes")
     if not txid_off and http is cut.http_request:
-        log("x-client-transaction-id 준비 중")
-        txid_fn = make_txid_provider(cookies)
+        prev_state = load_txid_state(str(env_obj.get("TXID_STATE_PATH") or "").strip())
+        out_state_path = str(env_obj.get("TXID_OUT_PATH") or "").strip()
+        txid_fn = make_txid_provider(cookies, prev_state=prev_state, out_path=out_state_path)
         if txid_fn("GET", "/i/api/graphql", False):
             log("x-client-transaction-id 준비 완료")
+        else:
+            txid_fn = None
 
     prev_clips = load_prev_clips(prev_path)
     cutoff = (now - timedelta(days=retention_days)).strftime("%Y-%m-%d")

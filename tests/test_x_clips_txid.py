@@ -1,6 +1,7 @@
 import base64
 import json
 import sys
+import tempfile
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -74,6 +75,42 @@ class TxidRetryTests(unittest.TestCase):
             provider = cx.make_txid_provider((AUTH, CT0), log_fn=lambda m: None)
             self.assertEqual(provider("GET", "/p"), "")
             self.assertEqual(provider("GET", "/p"), "")
+        finally:
+            x_txid.XClientTxId.create = original
+
+    def test_state_roundtrip_and_cached_provider(self):
+        gen = x_txid.XClientTxId([1, 2, 3, 4, 5, 6, 7, 8], "55ac20100100")
+        state = gen.to_state()
+        restored = x_txid.XClientTxId.from_state(state)
+        self.assertEqual(restored.vk_bytes, gen.vk_bytes)
+        self.assertEqual(restored.anim_key, gen.anim_key)
+        self.assertIsNone(x_txid.XClientTxId.from_state({"vk": [1, 2], "animKey": "x"}))
+        self.assertIsNone(x_txid.XClientTxId.from_state(None))
+
+        called = {"create": 0}
+
+        def no_network(*args, **kwargs):
+            called["create"] += 1
+            return gen
+
+        original = x_txid.XClientTxId.create
+        x_txid.XClientTxId.create = staticmethod(no_network)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "txid.json"
+                provider = cx.make_txid_provider(
+                    (AUTH, CT0), log_fn=lambda m: None, prev_state=state, out_path=str(out_path)
+                )
+                token = provider("GET", "/i/api/graphql/Q/SearchTimeline")
+                self.assertTrue(token)
+                self.assertEqual(called["create"], 0)
+                # 404 로 fresh 요청이 오면 새로 만들고 파일로 저장한다
+                fresh_token = provider("GET", "/i/api/graphql/Q/SearchTimeline", True)
+                self.assertTrue(fresh_token)
+                self.assertEqual(called["create"], 1)
+                self.assertTrue(out_path.exists())
+                saved = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["animKey"], "55ac20100100")
         finally:
             x_txid.XClientTxId.create = original
 

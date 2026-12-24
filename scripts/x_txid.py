@@ -397,13 +397,18 @@ def fetch_home_html(auth_token="", ct0="", timeout=25):
     encoded = urllib.parse.quote(HOME_URL, safe="")
     proxies = [
         f"https://api.allorigins.win/raw?url={encoded}",
-        f"https://api.codetabs.com/v1/proxy?quest={encoded}",
+        f"https://api.codetabs.com/v1/proxy/?quest={encoded}",
+        f"https://cors.eu.org/{HOME_URL}",
+        f"https://test.cors.workers.dev/?{HOME_URL}",
     ]
     for url in proxies:
-        status, text = _fetch(url, {"user-agent": USER_AGENT, "accept": "*/*"}, timeout=timeout)
-        if status == 200 and "twitter-site-verification" in text:
-            return text
-        problems.append(f"proxy HTTP {status}")
+        for attempt in (0, 1):
+            status, text = _fetch(url, {"user-agent": USER_AGENT, "accept": "*/*"}, timeout=timeout)
+            if status == 200 and "twitter-site-verification" in text:
+                return text
+            problems.append(f"proxy HTTP {status}")
+            if status == 200:
+                break
     raise XClIdError("X 페이지를 불러오지 못했어요 (" + ", ".join(problems) + ")")
 
 
@@ -433,3 +438,22 @@ class XClientTxId:
         num = random.randint(0, 255)
         out = bytearray([num, *[x ^ num for x in payload_bytes]])
         return base64.b64encode(out).decode("utf-8").strip("=")
+
+    def to_state(self):
+        return {
+            "vk": list(self.vk_bytes),
+            "animKey": self.anim_key,
+            "savedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+
+    @classmethod
+    def from_state(cls, state):
+        if not isinstance(state, dict):
+            return None
+        vk = state.get("vk")
+        anim_key = state.get("animKey")
+        if not isinstance(vk, list) or len(vk) < 8 or not all(isinstance(x, int) and 0 <= x <= 255 for x in vk):
+            return None
+        if not isinstance(anim_key, str) or not anim_key:
+            return None
+        return cls(list(vk), anim_key)
