@@ -14,10 +14,10 @@ on:
         type: string
         default: "30"
       max_pages:
-        description: "멤버당 최대 검색 페이지 (기본 4, 페이지당 20건)"
+        description: "멤버당 최대 검색 페이지 (기본 1, 페이지당 20건)"
         required: false
         type: string
-        default: "4"
+        default: "1"
       members:
         description: "특정 멤버 id 만 수집 (쉼표 구분, 비우면 15명 전부)"
         required: false
@@ -70,7 +70,7 @@ jobs:
           TXID_STATE_PATH: /tmp/x-clips-txid.json
           TXID_OUT_PATH: /tmp/x-clips-out/x-clips-txid.json
           RETENTION_DAYS: ${{ inputs.retention_days || '30' }}
-          MAX_PAGES: ${{ inputs.max_pages || '4' }}
+          MAX_PAGES: ${{ inputs.max_pages || '1' }}
           MEMBERS: ${{ inputs.members || '' }}
         run: python3 scripts/collect_x_clips.py
 
