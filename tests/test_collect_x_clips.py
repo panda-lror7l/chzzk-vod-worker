@@ -473,6 +473,38 @@ class MainTests(unittest.TestCase):
             self.assertEqual(saved["errors"], [])
             self.assertEqual(doc["stats"]["total"], 2)
 
+    def test_default_scheduled_run_is_one_page_with_polite_jitter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_path = os.path.join(tmp, "prev.json")
+            out_path = os.path.join(tmp, "out", "clips.json")
+            # 클립이 60개 미만이라 채워넣기 대상이어도 기본은 멤버당 1페이지만 본다
+            with open(prev_path, "w", encoding="utf-8") as f:
+                json.dump({"clips": [{"id": "1000", "member": "tabi", "date": "2026-12-24", "t": 1}]}, f)
+
+            page = search_json([tweet_result(tweet_id="2001")], "NEXT")
+            calls = []
+
+            def http(url, method="GET", headers=None, data=None, timeout=30):
+                calls.append(url)
+                return 200, json.dumps(page).encode(), {}
+
+            env_obj = {
+                "X_AUTH_TOKEN": AUTH,
+                "X_CT0": CT0,
+                "PREV_CLIPS_PATH": prev_path,
+                "OUT_CLIPS_PATH": out_path,
+                "X_SEARCH_QUERY_ID": "Q",
+            }
+            second = dict(TABI, id="second", name="둘째", handle="second", tag="#secondclip")
+            with mock.patch.object(cx, "MEMBERS", [TABI, second]), \
+                    mock.patch.object(cx.random, "uniform", wraps=lambda a, b: (calls.append((a, b)), 0)[1]):
+                cx.main(env_obj=env_obj, http=http, sleep_fn=lambda s: None, now=NOW)
+
+            pages = [c for c in calls if isinstance(c, str) and "SearchTimeline" in c]
+            jitters = [c for c in calls if isinstance(c, tuple)]
+            self.assertEqual(len(pages), 2)
+            self.assertEqual(jitters, [(2.5, 4.5)])
+
     def test_main_rejects_missing_cookies(self):
         with self.assertRaises(cx.CookieError):
             cx.main(env_obj={}, http=lambda *a, **k: (0, b"", {}), sleep_fn=lambda s: None, now=NOW)

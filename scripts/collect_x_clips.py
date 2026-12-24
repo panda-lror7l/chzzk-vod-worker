@@ -9,9 +9,9 @@ GitHub Actions `.github/workflows/collect-x-clips.yml` (매일 07:00 KST + workf
   PREV_CLIPS_PATH                지난번 clips.json (있으면 합쳐서 최신 상태 유지)
   OUT_CLIPS_PATH                 결과 clips.json 경로 (기본 data/clips.json)
   RETENTION_DAYS                 보관 일수 (기본 30)
-  MAX_PAGES                      멤버당 최대 검색 페이지 (기본 4, 페이지당 20건)
+  MAX_PAGES                      멤버당 최대 검색 페이지 (기본 1, 페이지당 20건)
   MEMBERS                        쉼표로 고른 멤버 id 만 수집 (디버그용, 비우면 15명 전부)
-  JITTER_MIN / JITTER_MAX        요청 사이 대기(초) 범위 (기본 1.5 ~ 3.0)
+  JITTER_MIN / JITTER_MAX        요청 사이 대기(초) 범위 (기본 2.5 ~ 4.5)
   X_SEARCH_QUERY_ID              SearchTimeline 쿼리 id 덮어쓰기 (선택)
   DRY_RUN=1                      파일을 쓰지 않고 요약만 출력
 """
@@ -626,7 +626,7 @@ def summarize(members, clips, now, retention_days, errors):
 
 
 def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_request,
-                   sleep_fn=time.sleep, jitter=(1.2, 2.4), query_ids=None, txid_fn=None,
+                   sleep_fn=time.sleep, jitter=(2.5, 4.5), query_ids=None, txid_fn=None,
                    backfill=False, cutoff_date=""):
     """멤버 한 명의 클립을 검색한다 -> (clips, error_message)."""
     query = build_search_query(member)
@@ -695,9 +695,9 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=KST)
     retention_days = max(1, _int(env_obj.get("RETENTION_DAYS"), 30) or 30)
-    max_pages = max(1, _int(env_obj.get("MAX_PAGES"), 4) or 4)
-    jitter_min = max(0.0, float(env_obj.get("JITTER_MIN") or 1.5))
-    jitter_max = max(jitter_min, float(env_obj.get("JITTER_MAX") or 3.0))
+    max_pages = max(1, _int(env_obj.get("MAX_PAGES"), 1) or 1)
+    jitter_min = max(0.0, float(env_obj.get("JITTER_MIN") or 2.5))
+    jitter_max = max(jitter_min, float(env_obj.get("JITTER_MAX") or 4.5))
     memory_dir = os.path.dirname(os.path.abspath(__file__))
     page_dir = os.path.dirname(memory_dir)
     prev_path = str(env_obj.get("PREV_CLIPS_PATH") or "").strip()
