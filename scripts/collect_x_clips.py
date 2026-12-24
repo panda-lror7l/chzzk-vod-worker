@@ -616,6 +616,36 @@ def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_req
     return fresh, ""
 
 
+def probe_x(cookies, http=cut.http_request):
+    auth_token, ct0 = cookies
+    api = x_api_headers(auth_token, ct0)
+    page = x_txid.page_headers(auth_token, ct0)
+    api_html = dict(api)
+    api_html["accept"] = page["accept"]
+    targets = [
+        ("tesla-page", "https://x.com/tesla", "GET", page),
+        ("tesla-api", "https://x.com/tesla", "GET", api_html),
+        ("home-api", "https://x.com/", "GET", api_html),
+        ("twitter-com", "https://twitter.com/tesla", "GET", page),
+        (
+            "v1.1-search",
+            "https://x.com/i/api/1.1/search/tweets.json?q=%23tabiclip%20filter%3Avideos%20-filter%3Aretweets&count=20&result_type=recent&tweet_mode=extended",
+            "GET",
+            api,
+        ),
+        (
+            "v1.1-search-api-host",
+            "https://api.x.com/1.1/search/tweets.json?q=%23tabiclip%20filter%3Avideos%20-filter%3Aretweets&count=20&result_type=recent&tweet_mode=extended",
+            "GET",
+            api,
+        ),
+    ]
+    for name, url, method, headers in targets:
+        status, body, resp_headers = http(url, method=method, headers=headers, timeout=25)
+        snippet = re.sub(r"\s+", " ", body.decode("utf-8", "replace")[:180]).strip()
+        log(f"probe {name}: HTTP {status} · {len(body)}b · {snippet}")
+
+
 def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     env_obj = os.environ if env_obj is None else env_obj
     auth_token = str(env_obj.get("X_AUTH_TOKEN") or "").strip()
@@ -637,6 +667,9 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     query_ids = [q for q in [str(env_obj.get("X_SEARCH_QUERY_ID") or "").strip()] if q] + SEARCH_QUERY_IDS
 
     only = [s.strip() for s in str(env_obj.get("MEMBERS") or "").split(",") if s.strip()]
+    if only == ["probe"]:
+        probe_x(cookies, http=http)
+        return None
     members = [m for m in MEMBERS if not only or m["id"] in only]
 
     txid_fn = None
