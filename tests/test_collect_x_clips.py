@@ -262,6 +262,21 @@ class SearchPageTests(unittest.TestCase):
         self.assertEqual(cursor, "CUR2")
         self.assertIn("search_by_raw_query", data["data"])
 
+    def test_product_disabled_falls_back_to_media(self):
+        products = []
+
+        def http(url, method="GET", headers=None, data=None, timeout=30):
+            variables = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["variables"][0])
+            products.append(variables["product"])
+            if variables["product"] == "Latest":
+                body = {"errors": [{"message": "InvalidArgument: ProductDisabled: Closed gate"}]}
+                return 200, json.dumps(body).encode(), {}
+            return 200, json.dumps(search_json([tweet_result()])).encode(), {}
+
+        data, cursor = cx.search_page("#tabiclip filter:videos", None, (AUTH, CT0), http=http, query_ids=["Q"])
+        self.assertEqual(products, ["Latest", "Media"])
+        self.assertEqual([c["id"] for c in cx.parse_search_page(data, TABI)], ["2001"])
+
     def test_search_page_auth_and_rate_limit(self):
         def http_401(url, method="GET", headers=None, data=None, timeout=30):
             return 401, b"", {}

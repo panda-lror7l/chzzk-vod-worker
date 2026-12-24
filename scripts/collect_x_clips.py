@@ -164,11 +164,11 @@ def x_api_headers(auth_token, ct0):
     }
 
 
-def build_search_url(query, cursor=None, query_id=""):
+def build_search_url(query, cursor=None, query_id="", product="Latest"):
     variables = {
         "rawQuery": query,
         "count": 20,
-        "product": "Latest",
+        "product": product,
         "querySource": "typed_query",
     }
     if cursor:
@@ -262,7 +262,7 @@ def make_txid_provider(cookies, log_fn=log, prev_state=None, out_path=""):
     return provider
 
 
-def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, timeout=30, txid_fn=None):
+def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, timeout=30, txid_fn=None, product="Latest"):
     """SearchTimeline 한 페이지 -> (data, 다음 커서)."""
     auth_token, ct0 = cookies
     ids = list(query_ids or []) or [env("X_SEARCH_QUERY_ID")] + SEARCH_QUERY_IDS
@@ -270,7 +270,7 @@ def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, t
     last_error = ""
     last_status = 0
     for query_id in ids:
-        url = build_search_url(query, cursor, query_id=query_id)
+        url = build_search_url(query, cursor, query_id=query_id, product=product)
         path = urllib.parse.urlsplit(url).path
         data = None
         for attempt in (0, 1):
@@ -291,6 +291,11 @@ def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, t
                 low = message.lower()
                 if message and ("authorized" in low or "authenticated" in low or "csrf" in low):
                     raise CookieError(ERR_AUTH)
+                if message and "productdisabled" in low and product == "Latest":
+                    return search_page(
+                        query, cursor, cookies, http=http, query_ids=query_ids,
+                        timeout=timeout, txid_fn=txid_fn, product="Media",
+                    )
                 if "search_by_raw_query" in (data.get("data") or {}) or not message:
                     return data, find_bottom_cursor(data)
                 last_error = message
