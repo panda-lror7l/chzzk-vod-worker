@@ -11,7 +11,7 @@ GitHub Actions `.github/workflows/collect-x-clips.yml` (매일 07:00 KST + workf
   RETENTION_DAYS                 보관 일수 (기본 30)
   MAX_PAGES                      멤버당 최대 검색 페이지 (기본 4, 페이지당 20건)
   MEMBERS                        쉼표로 고른 멤버 id 만 수집 (디버그용, 비우면 15명 전부)
-  JITTER_MIN / JITTER_MAX        요청 사이 대기(초) 범위 (기본 1.2 ~ 2.4)
+  JITTER_MIN / JITTER_MAX        요청 사이 대기(초) 범위 (기본 1.5 ~ 3.0)
   X_SEARCH_QUERY_ID              SearchTimeline 쿼리 id 덮어쓰기 (선택)
   DRY_RUN=1                      파일을 쓰지 않고 요약만 출력
 """
@@ -113,6 +113,7 @@ ERR_BAD_COOKIES = "X 쿠키 형식이 올바르지 않아요 — auth_token · c
 ERR_AUTH = "X 쿠키가 만료됐거나 맞지 않아요 — X_AUTH_TOKEN · X_CT0 를 새 값으로 다시 넣어 주세요."
 
 MAX_TEXT_LEN = 400
+RATE_LIMIT_WAITS = (60, 90)
 
 
 class CookieError(Exception):
@@ -588,11 +589,19 @@ def collect_member(member, cookies, known_ids, now, max_pages, http=cut.http_req
             data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids, txid_fn=txid_fn)
         except SearchError as e:
             if e.rate_limited and pages == 0:
-                sleep_fn(45)
-                try:
-                    data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids, txid_fn=txid_fn)
-                except SearchError as e2:
-                    return fresh, str(e2)
+                last_error = e
+                for wait_seconds in RATE_LIMIT_WAITS:
+                    sleep_fn(wait_seconds)
+                    try:
+                        data, next_cursor = search_page(query, cursor, cookies, http=http, query_ids=query_ids, txid_fn=txid_fn)
+                        last_error = None
+                        break
+                    except SearchError as e2:
+                        last_error = e2
+                        if not e2.rate_limited:
+                            return fresh, str(e2)
+                if last_error is not None:
+                    return fresh, str(last_error)
             elif pages == 0:
                 return fresh, str(e)
             else:
@@ -627,8 +636,8 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
         now = now.replace(tzinfo=KST)
     retention_days = max(1, _int(env_obj.get("RETENTION_DAYS"), 30) or 30)
     max_pages = max(1, _int(env_obj.get("MAX_PAGES"), 4) or 4)
-    jitter_min = max(0.0, float(env_obj.get("JITTER_MIN") or 1.2))
-    jitter_max = max(jitter_min, float(env_obj.get("JITTER_MAX") or 2.4))
+    jitter_min = max(0.0, float(env_obj.get("JITTER_MIN") or 1.5))
+    jitter_max = max(jitter_min, float(env_obj.get("JITTER_MAX") or 3.0))
     memory_dir = os.path.dirname(os.path.abspath(__file__))
     page_dir = os.path.dirname(memory_dir)
     prev_path = str(env_obj.get("PREV_CLIPS_PATH") or "").strip()
