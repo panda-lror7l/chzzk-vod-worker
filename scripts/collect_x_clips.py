@@ -232,11 +232,14 @@ def search_page(query, cursor, cookies, http=cut.http_request, query_ids=None, t
             last_error = message
             continue
         data_message = graphql_error(data) if isinstance(data, dict) else ""
-        last_error = data_message or f"HTTP {status}"
+        snippet = ""
+        if not data_message and body:
+            snippet = re.sub(r"\s+", " ", body.decode("utf-8", "replace")[:160]).strip()
+        last_error = data_message or snippet or f"HTTP {status}"
         if status in (400, 404):
             continue
         break
-    raise SearchError(f"검색 실패 ({last_error or ('HTTP %d' % last_status)})", status=last_status)
+    raise SearchError(f"검색 실패 (HTTP {last_status}: {last_error or '빈 응답'})", status=last_status)
 
 
 def find_bottom_cursor(data):
