@@ -659,8 +659,13 @@ def probe_x(cookies, http=cut.http_request):
     except OSError:
         html = ""
     log(f"probe curl-cli: HTTP {cp.stdout.strip()} · {cp.stderr.strip()[:120]} · {re.sub(r'\s+', ' ', html)[:160]}")
-    pip = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "curl_cffi"], capture_output=True, text=True, timeout=180)
-    log(f"probe pip curl_cffi: rc={pip.returncode} {pip.stderr.strip()[-160:]}")
+    pip = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--target", "/tmp/pylib", "curl_cffi"], capture_output=True, text=True, timeout=240)
+    log(f"probe pip curl_cffi: rc={pip.returncode} out={pip.stdout.strip()[-160:]} err={pip.stderr.strip()[-200:]}")
+    sys.path.insert(0, "/tmp/pylib")
+    try:
+        import libcurl_cffi_probe_placeholder  # noqa: F401
+    except Exception:
+        pass
     try:
         from curl_cffi import requests as creq  # type: ignore
 
