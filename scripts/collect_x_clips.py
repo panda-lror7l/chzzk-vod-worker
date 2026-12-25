@@ -12,6 +12,7 @@ GitHub Actions `.github/workflows/collect-x-clips.yml` (매일 07:00 KST + workf
   MAX_PAGES                      멤버당 최대 검색 페이지 (기본 1, 페이지당 20건)
   MEMBERS                        쉼표로 고른 멤버 id 만 수집 (디버그용, 비우면 15명 전부)
   JITTER_MIN / JITTER_MAX        요청 사이 대기(초) 범위 (기본 2.5 ~ 4.5)
+  MEMBER_DELAY_MIN / MEMBER_DELAY_MAX  멤버 사이 대기(초) 범위 (기본 180 ~ 190, 약 3분)
   X_SEARCH_QUERY_ID              SearchTimeline 쿼리 id 덮어쓰기 (선택)
   DRY_RUN=1                      파일을 쓰지 않고 요약만 출력
 """
@@ -698,6 +699,8 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     max_pages = max(1, _int(env_obj.get("MAX_PAGES"), 1) or 1)
     jitter_min = max(0.0, float(env_obj.get("JITTER_MIN") or 2.5))
     jitter_max = max(jitter_min, float(env_obj.get("JITTER_MAX") or 4.5))
+    member_delay_min = max(0.0, float(env_obj.get("MEMBER_DELAY_MIN") or 180))
+    member_delay_max = max(member_delay_min, float(env_obj.get("MEMBER_DELAY_MAX") or 190))
     memory_dir = os.path.dirname(os.path.abspath(__file__))
     page_dir = os.path.dirname(memory_dir)
     prev_path = str(env_obj.get("PREV_CLIPS_PATH") or "").strip()
@@ -731,7 +734,7 @@ def main(env_obj=None, http=cut.http_request, sleep_fn=time.sleep, now=None):
     errors = []
     for index, member in enumerate(members):
         if index > 0:
-            sleep_fn(random.uniform(jitter_min, jitter_max))
+            sleep_fn(random.uniform(member_delay_min, member_delay_max))
         backfill = prev_by_member.get(member["id"], 0) < BACKFILL_MIN_CLIPS
         log(f"{member['name']} ({member['tag']}) 검색" + (" · 채워넣기" if backfill else ""))
         fresh, error = collect_member(

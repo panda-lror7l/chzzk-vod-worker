@@ -503,7 +503,7 @@ class MainTests(unittest.TestCase):
             pages = [c for c in calls if isinstance(c, str) and "SearchTimeline" in c]
             jitters = [c for c in calls if isinstance(c, tuple)]
             self.assertEqual(len(pages), 2)
-            self.assertEqual(jitters, [(2.5, 4.5)])
+            self.assertEqual(jitters, [(180.0, 190.0)])
 
     def test_main_rejects_missing_cookies(self):
         with self.assertRaises(cx.CookieError):
