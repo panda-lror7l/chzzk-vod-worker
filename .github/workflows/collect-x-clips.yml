@@ -34,7 +34,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 70
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -73,6 +73,8 @@ jobs:
           MAX_PAGES: ${{ inputs.max_pages || '1' }}
           MEMBERS: ${{ inputs.members || '' }}
         run: python3 scripts/collect_x_clips.py
+        MEMBER_DELAY_MIN: 180
+        MEMBER_DELAY_MAX: 190
 
       - name: Publish clips.json
         run: |
