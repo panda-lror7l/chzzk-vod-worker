@@ -166,6 +166,23 @@ def parse_top_k(value):
     return k
 
 
+def parse_resume_version(value):
+    """빈 값이면 None, 아니면 1 이상 정수 (이미 push 된 Kaggle 버전 이어받기)."""
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    if s.startswith("v"):
+        s = s[1:]
+    if not re.fullmatch(r"\d+", s):
+        raise ValueError(f"resume_version 은 1 이상의 정수여야 해요: {value!r}")
+    v = int(s)
+    if v < 1:
+        raise ValueError(f"resume_version 은 1 이상이어야 해요: {value!r}")
+    return v
+
+
 def build_override(vod_ids, time_start=None, time_end=None, top_k=None) -> dict:
     """노트북 설정 셀의 CHZZK_OVERRIDE 에 넣을 값.
 
@@ -676,6 +693,8 @@ def parse_args(argv=None):
     p.add_argument("--upload-media-vault", action="store_true", help="결과를 Modal media-vault transcripts/Chzzk/... 에 업로드")
     p.add_argument("--timeout-minutes", type=float, default=DEFAULT_TIMEOUT_MINUTES,
                    help=f"Kaggle 완료 대기 최대 시간(분, 최대 {MAX_TIMEOUT_MINUTES:.0f} — 기본 {DEFAULT_TIMEOUT_MINUTES:.0f})")
+    p.add_argument("--resume-version", default="",
+                   help="이미 push 된 Kaggle 버전 번호를 이어서 기다린다 (새로 push 하지 않음, 예: 1)")
     p.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help="상태 확인 간격(초, 기본 25)")
     p.add_argument("--output-dir", default="kaggle-output", help="Kaggle 결과를 내려받을 폴더")
     p.add_argument("--notebook-dir", default="", help="노트북·kernel-metadata.json 폴더 (기본 kaggle/chzzk-highlight-transcriber)")
@@ -729,6 +748,7 @@ def main(argv=None) -> int:
         vod_ids = parse_vod_ids(args.vod_ids)
         top_k = parse_top_k(args.top_k)
         override = build_override(vod_ids, args.time_start, args.time_end, top_k)
+        resume_version = parse_resume_version(args.resume_version)
         timeout_sec = float(args.timeout_minutes) * 60.0
         if not 60.0 <= timeout_sec <= MAX_TIMEOUT_MINUTES * 60.0:
             raise DispatchError(f"timeout_minutes 는 1~{MAX_TIMEOUT_MINUTES:.0f} 분 사이여야 해요: {args.timeout_minutes}")
@@ -745,27 +765,33 @@ def main(argv=None) -> int:
         log(f"🔒 노트북 {kernel} · is_private={meta.get('is_private')} · machine_shape={meta.get('machine_shape')} · "
             f"internet={meta.get('enable_internet')}")
 
-        push_dir = Path(tempfile.mkdtemp(prefix="kaggle-highlight-push-"))
-        try:
-            prepare_push_dir(notebook_dir, patched_nb, meta, push_dir)
-            if args.dry_run:
-                log("🧪 dry-run: push 하지 않고 종료해요")
-                log("CHZZK_OVERRIDE = " + json.dumps(override, ensure_ascii=False))
-                return 0
-
-            session_timeout = int(min(5400, max(600, round(timeout_sec))))
-            log(f"🚀 kaggle kernels push -p <tmp> -t {session_timeout}")
-            push = _run_cmd([args.kaggle_bin, "kernels", "push", "-p", str(push_dir), "-t", str(session_timeout)], timeout=240)
-            push_out = ((push.stdout or "") + "\n" + (push.stderr or "")).strip()
-            if push_out:
-                log(push_out)
-            if push.returncode != 0:
-                raise KernelRunError(f"kaggle kernels push 실패 (exit {push.returncode})")
-            version, kernel_url = parse_push_output(push_out)
+        if resume_version is not None:
+            version = int(resume_version)
+            kernel_url = f"https://www.kaggle.com/code/{kernel}"
             ref = f"{kernel}/{version}"
-            log(f"✅ Kaggle 버전 v{version} push 완료 — {kernel_url}")
-        finally:
-            shutil.rmtree(push_dir, ignore_errors=True)
+            log(f"⏭️ 이미 push 된 Kaggle 버전 v{version} 를 이어서 기다려요 (새 push 없음) — {ref}")
+        else:
+            push_dir = Path(tempfile.mkdtemp(prefix="kaggle-highlight-push-"))
+            try:
+                prepare_push_dir(notebook_dir, patched_nb, meta, push_dir)
+                if args.dry_run:
+                    log("🧪 dry-run: push 하지 않고 종료해요")
+                    log("CHZZK_OVERRIDE = " + json.dumps(override, ensure_ascii=False))
+                    return 0
+
+                session_timeout = int(min(5400, max(600, round(timeout_sec))))
+                log(f"🚀 kaggle kernels push -p <tmp> -t {session_timeout}")
+                push = _run_cmd([args.kaggle_bin, "kernels", "push", "-p", str(push_dir), "-t", str(session_timeout)], timeout=240)
+                push_out = ((push.stdout or "") + "\n" + (push.stderr or "")).strip()
+                if push_out:
+                    log(push_out)
+                if push.returncode != 0:
+                    raise KernelRunError(f"kaggle kernels push 실패 (exit {push.returncode})")
+                version, kernel_url = parse_push_output(push_out)
+                ref = f"{kernel}/{version}"
+                log(f"✅ Kaggle 버전 v{version} push 완료 — {kernel_url}")
+            finally:
+                shutil.rmtree(push_dir, ignore_errors=True)
 
         def get_status_text(kref: str) -> str:
             proc = _run_cmd([args.kaggle_bin, "kernels", "status", kref], timeout=120)

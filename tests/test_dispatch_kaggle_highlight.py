@@ -54,6 +54,15 @@ class ConfigPatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dkh.parse_top_k(bad)
 
+    def test_parse_resume_version(self):
+        self.assertIsNone(dkh.parse_resume_version(""))
+        self.assertIsNone(dkh.parse_resume_version(None))
+        self.assertEqual(dkh.parse_resume_version("1"), 1)
+        self.assertEqual(dkh.parse_resume_version("v2"), 2)
+        for bad in ("0", "-1", "abc", "v"):
+            with self.assertRaises(ValueError):
+                dkh.parse_resume_version(bad)
+
     def test_build_override_only_includes_given_values(self):
         ov = dkh.build_override(["16897093"])
         self.assertEqual(ov, {"VOD_IDS": ["16897093"], "UPLOAD_TO_MEDIA_VAULT": False})

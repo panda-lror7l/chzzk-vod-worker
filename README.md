@@ -124,10 +124,11 @@ Kaggle 비공개 노트북 **`tabilove0907/chzzk-highlight-transcriber-t4x2`**(G
 | `top_k` | | 하이라이트 개수 1~30 (기본 `15`) |
 | `upload_to_media_vault` | | 결과를 media-vault `transcripts/Chzzk/<채널>/<날짜>/` 에 올리기 (기본 `true`) |
 | `timeout_minutes` | | Kaggle 완료까지 최대 대기(분, 1~90 — 기본 `25`) |
+| `resume_version` | | 이미 push 돼 대기·실행 중인 Kaggle 버전 번호를 이어서 기다리기 (예: `1` — 새로 push 안 함, 비우면 새로 push) |
 
 - **동작**: `scripts/dispatch_kaggle_highlight.py` 가 `kaggle/chzzk-highlight-transcriber/chzzk_highlight_transcriber.ipynb` 사본의 설정 셀 `CHZZK_OVERRIDE = {...}` 한 줄만 바꿔 임시 폴더에 쓰고 `kaggle kernels push` 합니다. 저장소의 노트북 원본·`kaggle-notebooks/` 원본은 바뀌지 않습니다.
 - **항상 Private**: `kaggle/chzzk-highlight-transcriber/kernel-metadata.json` 의 `is_private: true` · `enable_gpu: true` · `enable_internet: true` · `machine_shape: "NvidiaTeslaT4"`(GPU T4 x2)를 push 전에 검증하고, 하나라도 어긋나면 push 하지 않고 멈춥니다.
-- **대기·다운로드**: push 가 돌려준 버전(`vN`)을 고정해 25초 간격으로 `kaggle kernels status` 를 확인하고(기본 25분, 최대 90분 대기), 끝나면 `kaggle kernels output` 으로 결과를 `kaggle-output/` 에 내려받아 필수 파일 5종이 비어 있지 않은지 확인합니다. zip 만 있으면 안전하게 풀어서 찾습니다.
+- **대기·다운로드**: push 가 돌려준 버전(`vN`)을 고정해 25초 간격으로 `kaggle kernels status` 를 확인하고(기본 25분, 최대 90분 대기), 끝나면 `kaggle kernels output` 으로 결과를 `kaggle-output/` 에 내려받아 필수 파일 5종이 비어 있지 않은지 확인합니다. zip 만 있으면 안전하게 풀어서 찾습니다. Kaggle GPU 대기열이 길어 시간 초과되면, 그 실행이 남긴 버전 번호를 `resume_version` 에 넣고 `timeout_minutes=90` 으로 다시 돌리면 새 GPU 실행 없이 그 버전을 이어서 기다립니다.
 - **media-vault 업로드**: `MEDIA_VAULT_TOKEN` Bearer 로 `POST /upload` — 노트북이 아니라 Actions 안에서만 토큰을 씁니다(노트북에는 media-vault 토큰을 넣지 않음). 폴더는 `transcript.json` 의 채널명·방송일로 정하고(`transcripts/Chzzk/아카네 리제/2026-12-28`), 파일마다 응답의 `sha256`·`size` 가 로컬과 같은지 확인합니다. 같은 채널·날짜에 다시 올리면 같은 이름의 파일을 덮어씁니다.
 - **요약**: 결과(입력값·Kaggle 버전/URL·대기 시간·GPU·파일 목록·media-vault 업로드 sha256 확인·남은 GPU 쿼터)를 `GITHUB_STEP_SUMMARY` 에 한국어로 적고, `kaggle-output/` 를 artifact 로 올립니다(14일 보관).
 - **로컬 미리보기**: `python3 scripts/dispatch_kaggle_highlight.py --vod-ids 16897093 --time-start 2:26:44 --time-end 2:34:42 --top-k 5 --dry-run` (push 없이 패치된 설정만 확인).
