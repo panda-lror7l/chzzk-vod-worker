@@ -1,0 +1,93 @@
+name: kaggle-highlight
+
+# 🎬 Kaggle 비공개 노트북(tabilove0907/chzzk-highlight-transcriber-t4x2 · GPU T4 x2)으로
+#    치지직 다시보기 하이라이트·전사·요약을 만들고 Modal media-vault(비공개)
+#    `transcripts/Chzzk/<채널>/<날짜>/` 에 올린다.
+#    · kaggle kernels push → status 폴링(25초) → output 다운로드 → 파일 5종 검증 → media-vault 업로드(sha256 확인)
+#    · 노트북은 항상 Private(is_private=true) 로만 push 한다.
+#    · Secrets: KAGGLE_API_TOKEN (Kaggle API token), MEDIA_VAULT_TOKEN (Modal media-vault Bearer)
+#      MEDIA_VAULT_TOKEN 은 노트북이 아니라 이 Actions 안에서만 쓴다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      vod_ids:
+        description: "치지직 다시보기 번호 (쉼표 구분, 예: 16897093 또는 16897093,16897094)"
+        required: true
+        type: string
+      time_start:
+        description: "정리 시작 (HH:MM:SS 또는 초, 비우면 처음부터)"
+        required: false
+        type: string
+        default: ""
+      time_end:
+        description: "정리 끝 (HH:MM:SS 또는 초, 비우면 끝까지)"
+        required: false
+        type: string
+        default: ""
+      top_k:
+        description: "하이라이트 개수 (1~30, 비우면 노트북 기본값 15)"
+        required: false
+        type: string
+        default: "15"
+      upload_to_media_vault:
+        description: "결과를 Modal media-vault transcripts/Chzzk/<채널>/<날짜>/ 에 올리기"
+        required: false
+        type: boolean
+        default: true
+      timeout_minutes:
+        description: "Kaggle 실행 최대 대기(분, 1~90 — 기본 25)"
+        required: false
+        type: string
+        default: "25"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kaggle-highlight
+  cancel-in-progress: false
+
+jobs:
+  kaggle-highlight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 125
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Kaggle CLI
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade "kaggle>=2.0"
+          kaggle --version
+
+      - name: Run Kaggle highlight pipeline to media-vault
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          MEDIA_VAULT_TOKEN: ${{ secrets.MEDIA_VAULT_TOKEN }}
+          INPUT_VOD_IDS: ${{ inputs.vod_ids }}
+          INPUT_TIME_START: ${{ inputs.time_start }}
+          INPUT_TIME_END: ${{ inputs.time_end }}
+          INPUT_TOP_K: ${{ inputs.top_k }}
+          INPUT_UPLOAD: ${{ inputs.upload_to_media_vault }}
+          INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+          ARGS=(--vod-ids "$INPUT_VOD_IDS" --top-k "$INPUT_TOP_K" --timeout-minutes "$INPUT_TIMEOUT_MINUTES" --output-dir kaggle-output)
+          if [ -n "$INPUT_TIME_START" ]; then ARGS+=(--time-start "$INPUT_TIME_START"); fi
+          if [ -n "$INPUT_TIME_END" ]; then ARGS+=(--time-end "$INPUT_TIME_END"); fi
+          if [ "$INPUT_UPLOAD" = "true" ]; then ARGS+=(--upload-media-vault); fi
+          python3 scripts/dispatch_kaggle_highlight.py "${ARGS[@]}"
+
+      - name: Upload result files (artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaggle-highlight-${{ github.run_id }}
+          path: kaggle-output/
+          retention-days: 14
+          if-no-files-found: warn
