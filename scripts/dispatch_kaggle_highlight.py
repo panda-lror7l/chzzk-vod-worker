@@ -205,10 +205,19 @@ def build_override(vod_ids, time_start=None, time_end=None, top_k=None) -> dict:
     return override
 
 
+def _py_literal(value) -> str:
+    """노트북 코드에 그대로 넣을 파이썬 리터럴.
+
+    json.dumps 를 쓰면 불리언이 ``false`` 로 나와 파이썬에서 NameError 가 나므로
+    repr 기반으로 직렬화한다(문자열·리스트·정수·불리언·None 모두 그대로 유효한 파이썬).
+    """
+    return repr(value)
+
+
 def patch_notebook(nb: dict, override: dict) -> dict:
     """노트북 사본의 설정 셀에서 CHZZK_OVERRIDE 한 줄만 바꿔 끼운다."""
     patched = copy.deepcopy(nb)
-    payload = "CHZZK_OVERRIDE = " + json.dumps(override, ensure_ascii=False)
+    payload = "CHZZK_OVERRIDE = " + _py_literal(override)
     hits = []
     for idx, cell in enumerate(patched.get("cells") or []):
         if cell.get("cell_type") != "code":
@@ -776,7 +785,7 @@ def main(argv=None) -> int:
                 prepare_push_dir(notebook_dir, patched_nb, meta, push_dir)
                 if args.dry_run:
                     log("🧪 dry-run: push 하지 않고 종료해요")
-                    log("CHZZK_OVERRIDE = " + json.dumps(override, ensure_ascii=False))
+                    log("CHZZK_OVERRIDE = " + _py_literal(override))
                     return 0
 
                 session_timeout = int(min(5400, max(600, round(timeout_sec))))

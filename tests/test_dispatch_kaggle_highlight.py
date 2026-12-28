@@ -100,8 +100,12 @@ class ConfigPatchTests(unittest.TestCase):
         cfg = "".join(patched["cells"][2]["source"])
         m = dkh.OVERRIDE_RE.search(cfg)
         self.assertIsNotNone(m)
-        payload = json.loads(m.group(0).split("=", 1)[1].strip())
-        self.assertEqual(payload, override)
+        # 실제로 파이썬이 그대로 실행할 수 있는 리터럴이어야 한다 (json의 false → NameError 방지)
+        ns = {}
+        exec(compile(m.group(0), "<config>", "exec"), ns)
+        self.assertEqual(ns["CHZZK_OVERRIDE"], override)
+        self.assertIn("False", m.group(0))
+        self.assertNotIn("false", m.group(0))
         self.assertIn("globals().update(CHZZK_OVERRIDE)", cfg)
         # 셀 소스는 줄 목록으로 유지 (nbformat 형식)
         self.assertIsInstance(patched["cells"][2]["source"], list)
@@ -154,7 +158,9 @@ class ConfigPatchTests(unittest.TestCase):
             dest = dkh.prepare_push_dir(NOTEBOOK_DIR, patched, meta, Path(tmp) / "push")
             written = json.loads((dest / meta["code_file"]).read_text(encoding="utf-8"))
             cfg = "".join(written["cells"][2]["source"])
-            self.assertIn('"TOP_K_HIGHLIGHTS": 3', cfg)
+            ns = {}
+            exec(compile(dkh.OVERRIDE_RE.search(cfg).group(0), "<config>", "exec"), ns)
+            self.assertEqual(ns["CHZZK_OVERRIDE"], dkh.build_override(["16897093"], top_k=3))
             self.assertEqual(json.loads((dest / "kernel-metadata.json").read_text(encoding="utf-8")), meta)
 
 
