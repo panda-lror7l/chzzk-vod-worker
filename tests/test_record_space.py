@@ -1,5 +1,7 @@
 import json
+import hashlib
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -649,6 +651,222 @@ class RunFlowTests(unittest.TestCase):
         self.assertEqual(len(ytdlp_calls), 2)
         self.assertIn("--cookies", ytdlp_calls[0])
         self.assertNotIn(STREAM_URL, json.dumps(ytdlp_calls, ensure_ascii=False))
+
+
+class ModalVaultTests(unittest.TestCase):
+    VAULT_TOKEN = "vault-test-token-xyz"
+
+    def _parse_multipart(self, content_type, data):
+        boundary = content_type.split("boundary=")[1]
+        parts = {}
+        for part in data.split(("--" + boundary).encode())[1:]:
+            if part.startswith(b"--"):
+                break
+            head, sep, body = part.partition(b"\r\n\r\n")
+            if not sep:
+                continue
+            if body.endswith(b"\r\n"):
+                body = body[:-2]
+            name = re.search(r'name="([^"]+)"', head.decode("utf-8")).group(1)
+            parts[name] = body
+        return parts
+
+    def _vault_http(self, calls, fallback=None, status=200, detail=None, bad_sha=False):
+        def fake_http(url, method="GET", headers=None, data=None, timeout=60):
+            if url.endswith("/upload") and "modal.run" in url:
+                calls.append({"url": url, "method": method, "headers": dict(headers or {}), "data": data, "timeout": timeout})
+                if status != 200:
+                    return status, json.dumps({"detail": detail or "unauthorized"}).encode(), {}
+                parts = self._parse_multipart(headers["Content-Type"], data)
+                sha = hashlib.sha256(parts["file"]).hexdigest()
+                if bad_sha:
+                    sha = "0" * 64
+                payload = {
+                    "ok": True,
+                    "path": f"{parts['folder'].decode()}/{parts['filename'].decode()}",
+                    "folder": parts["folder"].decode().split("/")[0],
+                    "subfolder": "/".join(parts["folder"].decode().split("/")[1:]),
+                    "name": parts["filename"].decode(),
+                    "size": len(parts["file"]),
+                    "sha256": sha,
+                }
+                return 200, json.dumps(payload).encode(), {}
+            if fallback is not None:
+                return fallback(url, method=method, headers=headers, data=data, timeout=timeout)
+            return 500, b"", {}
+
+        return fake_http
+
+    def test_build_vault_folder_and_filename_match_drive_when_short(self):
+        self.assertEqual(record_space.build_vault_folder("아라하시 타비", "2026-12-23"), "spaces/아라하시 타비/2026-12-23")
+        self.assertEqual(
+            record_space.build_vault_filename("아라하시 타비", "2026-12-23", "저녁 수다", SPACE_ID),
+            record_space.build_filename("아라하시 타비", "2026-12-23", "저녁 수다", SPACE_ID),
+        )
+
+    def test_build_vault_names_strip_forbidden_chars_dots_and_cap_200_bytes(self):
+        dirty = "제목..: *?/<>| 입니다\u200d❤️🔥"
+        folder = record_space.build_vault_folder("한/글", "2026-12-23")
+        self.assertTrue(folder.startswith("spaces/"))
+        self.assertEqual(folder.count("/"), 2)
+        for seg in folder.split("/"):
+            self.assertNotIn("..", seg)
+            self.assertFalse(seg.startswith("."))
+            self.assertLessEqual(len(seg.encode("utf-8")), 200)
+        long_title = "가나다라마바사" * 40
+        name = record_space.build_vault_filename("아라하시 타비", "2026-12-23", long_title, SPACE_ID)
+        self.assertTrue(name.endswith(".m4a"))
+        self.assertLessEqual(len(name.encode("utf-8")), 200)
+        self.assertNotIn("..", name)
+        name2 = record_space.build_vault_filename("아라하시 타비", "2026-12-23", dirty, SPACE_ID)
+        for ch in '/\\<>:"|?*':
+            self.assertNotIn(ch, name2)
+        self.assertNotIn("\u200d", name2)
+        self.assertLessEqual(len(name2.encode("utf-8")), 200)
+
+    def test_upload_to_modal_vault_skips_without_token(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.m4a")
+            Path(path).write_bytes(b"audio")
+            out = record_space.upload_to_modal_vault(
+                env_obj(MEDIA_VAULT_TOKEN=""), path, "아라하시 타비", "2026-12-23", space_id=SPACE_ID, http=lambda *a, **k: calls.append(a)
+            )
+        self.assertTrue(out["skipped"])
+        self.assertEqual(calls, [])
+
+    def test_upload_to_modal_vault_posts_multipart_and_verifies_sha256(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.m4a")
+            Path(path).write_bytes(b"m4a-audio" * 100)
+            out = record_space.upload_to_modal_vault(
+                env_obj(MEDIA_VAULT_TOKEN=self.VAULT_TOKEN), path, "아라하시 타비", "2026-12-23", space_id=SPACE_ID, http=self._vault_http(calls)
+            )
+        self.assertFalse(out["skipped"])
+        self.assertEqual(out["folder"], "spaces/아라하시 타비/2026-12-23")
+        self.assertEqual(out["path"], "spaces/아라하시 타비/2026-12-23/아라하시 타비 2026-12-23 스페이스 1ZkKzjkVwzLKv.m4a")
+        self.assertTrue(out["verified"])
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call["url"], record_space.MODAL_VAULT_URL + "/upload")
+        self.assertEqual(call["method"], "POST")
+        self.assertEqual(call["headers"]["Authorization"], "Bearer " + self.VAULT_TOKEN)
+        parts = self._parse_multipart(call["headers"]["Content-Type"], call["data"])
+        self.assertEqual(parts["folder"].decode(), "spaces/아라하시 타비/2026-12-23")
+        self.assertTrue(parts["filename"].decode().endswith(".m4a"))
+        self.assertEqual(parts["file"], b"m4a-audio" * 100)
+        self.assertNotIn(self.VAULT_TOKEN, json.dumps(out, ensure_ascii=False))
+
+    def test_upload_to_modal_vault_reports_error_without_leaking_token(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.m4a")
+            Path(path).write_bytes(b"audio")
+            with self.assertRaises(record_space.SpaceError) as ctx:
+                record_space.upload_to_modal_vault(
+                    env_obj(MEDIA_VAULT_TOKEN=self.VAULT_TOKEN), path, "아라하시 타비", "2026-12-23", space_id=SPACE_ID,
+                    http=self._vault_http(calls, status=500, detail="upload failed: OSError"),
+                )
+        self.assertIn("HTTP 500", str(ctx.exception))
+        self.assertIn("upload failed", str(ctx.exception))
+        self.assertNotIn(self.VAULT_TOKEN, str(ctx.exception))
+
+    def test_run_uploads_drive_and_modal_vault_and_dms_both(self):
+        drive_calls = []
+        dms = []
+        runner, _ = RunFlowTests()._runner()
+        kwargs = RunFlowTests()._drive_kwargs(drive_calls)
+        drive_http_fn = kwargs["http"]
+        modal_calls = []
+        kwargs["http"] = self._vault_http(modal_calls, fallback=drive_http_fn)
+        out = record_space.run(
+            env_obj(MEDIA_VAULT_TOKEN=self.VAULT_TOKEN),
+            dm_sender=lambda *a: dms.append(a) or True,
+            runner=runner,
+            **kwargs,
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["drive_email"], "tabilove.0907.bboong@gmail.com")
+        self.assertTrue(out["file_link"].startswith("https://drive.google.com/file/d/"))
+        self.assertEqual(out["modal_path"], "spaces/아라하시 타비/2026-12-23/아라하시 타비 2026-12-23 저녁 수다 스페이스.m4a")
+        self.assertTrue(out["modal_verified"])
+        self.assertEqual(out["drive_error"], "")
+        self.assertEqual(out["modal_error"], "")
+        self.assertEqual(len(modal_calls), 1)
+        done_desc = dms[1][2]["embeds"][0]["description"]
+        self.assertIn("tabilove.0907.bboong@gmail.com", done_desc)
+        self.assertIn("media-vault", done_desc)
+        self.assertIn(out["modal_path"], done_desc)
+        self.assertNotIn(self.VAULT_TOKEN, json.dumps(dms, ensure_ascii=False))
+        self.assertNotIn(self.VAULT_TOKEN, json.dumps(out, ensure_ascii=False))
+
+    def test_run_modal_failure_never_breaks_drive_backup(self):
+        drive_calls = []
+        dms = []
+        runner, _ = RunFlowTests()._runner()
+        kwargs = RunFlowTests()._drive_kwargs(drive_calls)
+        modal_calls = []
+        kwargs["http"] = self._vault_http(modal_calls, fallback=kwargs["http"], status=503, detail="temporarily unavailable")
+        out = record_space.run(
+            env_obj(MEDIA_VAULT_TOKEN=self.VAULT_TOKEN),
+            dm_sender=lambda *a: dms.append(a) or True,
+            runner=runner,
+            **kwargs,
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["drive_email"], "tabilove.0907.bboong@gmail.com")
+        self.assertTrue(out["file_link"].startswith("https://drive.google.com/file/d/"))
+        self.assertEqual(out["modal_path"], "")
+        self.assertIn("HTTP 503", out["modal_error"])
+        self.assertTrue(out["dm_sent"])
+        done_desc = dms[1][2]["embeds"][0]["description"]
+        self.assertIn("media-vault 업로드 실패", done_desc)
+        self.assertIn("drive.google.com", done_desc)
+
+    def test_run_drive_failure_still_uploads_to_modal_vault(self):
+        drive_calls = []
+        dms = []
+        runner, _ = RunFlowTests()._runner()
+        kwargs = RunFlowTests()._drive_kwargs(drive_calls)
+        drive_http_fn = kwargs["http"]
+        # 드라이브 용량 조회 실패 → 드라이브 업로드만 실패
+        kwargs["quota_getter"] = lambda token, http=None: None
+        modal_calls = []
+        kwargs["http"] = self._vault_http(modal_calls, fallback=drive_http_fn)
+        out = record_space.run(
+            env_obj(MEDIA_VAULT_TOKEN=self.VAULT_TOKEN),
+            dm_sender=lambda *a: dms.append(a) or True,
+            runner=runner,
+            **kwargs,
+        )
+        self.assertTrue(out["ok"])
+        self.assertIn("용량을 확인하지 못했어요", out["drive_error"])
+        self.assertEqual(out["drive_email"], "")
+        self.assertEqual(out["file_link"], "")
+        self.assertEqual(out["modal_path"], "spaces/아라하시 타비/2026-12-23/아라하시 타비 2026-12-23 저녁 수다 스페이스.m4a")
+        self.assertTrue(out["modal_verified"])
+        self.assertEqual(len(modal_calls), 1)
+        done_desc = dms[1][2]["embeds"][0]["description"]
+        self.assertIn("드라이브 업로드 실패", done_desc)
+        self.assertIn(out["modal_path"], done_desc)
+
+    def test_run_both_uploads_failing_raises_cut_error(self):
+        drive_calls = []
+        runner, _ = RunFlowTests()._runner()
+        kwargs = RunFlowTests()._drive_kwargs(drive_calls)
+        kwargs["quota_getter"] = lambda token, http=None: None
+        modal_calls = []
+        kwargs["http"] = self._vault_http(modal_calls, fallback=kwargs["http"], status=500, detail="upload failed: OSError")
+        with self.assertRaises(cut.CutError) as ctx:
+            record_space.run(
+                env_obj(MEDIA_VAULT_TOKEN=self.VAULT_TOKEN),
+                dm_sender=lambda *a: True,
+                runner=runner,
+                **kwargs,
+            )
+        self.assertIn("용량을 확인하지 못했어요", str(ctx.exception))
+        self.assertEqual(len(modal_calls), 1, "드라이브가 실패해도 media-vault 업로드는 시도한다")
 
 
 class EnsureYtdlpTests(unittest.TestCase):

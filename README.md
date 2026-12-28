@@ -107,7 +107,8 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 - **인증 쿠키**: X 내부 API(`AudioSpaceById` · `live_video_stream/status`)는 로그인 쿠키가 필요합니다. `X_AUTH_TOKEN`(auth_token) · `X_CT0`(ct0) 는 GitHub Secrets 에만 두고, 스크립트는 0600 권한의 임시 Netscape `cookies.txt` 로만 써서 작업이 끝나면 바로 지웁니다(로그·저장소에 남기지 않음).
 - **녹음 방식**: X 내부 API로 메타·라이브 HLS 스트림을 찾고(cjmaxik/twspace-dl 흐름 — 실패하면 `yt-dlp` 폴백) `ffmpeg` 로 스페이스가 끝날 때까지 또는 `timeout_minutes` 상한까지 AAC `.m4a` 로 녹음합니다. 상한에 닿아도 그때까지 녹음한 파일을 마무리해 업로드합니다.
 - **드라이브**: `X 스페이스` 아래 멤버명(또는 호스트 핸들) 폴더 → KST `YYYY-MM-DD` 폴더에 올립니다. X 스페이스 녹음은 **`tabilove.0907.bboong@gmail.com` 계정 전용**이라 `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` 만 사용합니다(다른 계정의 드라이브로 넘기지 않고, 토큰이 없거나 다른 계정이거나 용량이 부족하면 명확한 실패 DM 으로 멈춥니다).
-- **알림**: 녹음 시작(`🎙️ 스페이스 녹음 시작 · <멤버>`) · 완료(드라이브 파일·폴더 링크, 길이, 용량) · 실패(쿠키 미설정/만료, 이미 끝난 스페이스, ffmpeg 오류 등 한국어 이유)를 DM으로 보냅니다.
+- **Modal media-vault(비공개 보관함)**: 드라이브 업로드와 별개로 같은 `.m4a` 를 `https://tabilove-0907-bboong--media-vault-api.us-east.modal.run` 의 `spaces/<멤버>/<YYYY-MM-DD>/<파일명>` 에도 올립니다(`MEDIA_VAULT_TOKEN` Bearer). media-vault 는 경로 조각을 200바이트로 제한해 파일명이 길면 그 한도에 맞게 줄이고, 업로드 응답의 `sha256`·`size` 로 바이트를 확인합니다. 드라이브와 media-vault 는 서로 독립이라 한쪽이 실패해도 다른 쪽 저장은 그대로 진행하고 완료 DM 에 어느 쪽이 실패했는지 적습니다(둘 다 실패해야 실패). `MEDIA_VAULT_TOKEN` 이 없으면 media-vault 업로드만 건너뜁니다.
+- **알림**: 녹음 시작(`🎙️ 스페이스 녹음 시작 · <멤버>`) · 완료(드라이브 파일·폴더 링크, media-vault 경로, 길이, 용량) · 실패(쿠키 미설정/만료, 이미 끝난 스페이스, ffmpeg 오류 등 한국어 이유)를 DM으로 보냅니다.
 - **지원 범위**: 지금 라이브 중인 스페이스만 녹음합니다. 이미 끝난 스페이스의 다시듣기(아카이브)는 지원하지 않습니다.
 
 ### 필요한 Secrets
@@ -121,6 +122,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | 기본 드라이브(`yongjiarc@gmail.com`) OAuth refresh token |
 | `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` | `tabilove.0907.bboong@gmail.com` OAuth refresh token — `X 스페이스` 녹음 전용(다른 워크플로에서는 예비 드라이브) |
 | `X_AUTH_TOKEN` / `X_CT0` | `record-space.yml`·`collect-x-clips.yml` — X 인증 쿠키(`auth_token` · `ct0`) |
+| `MEDIA_VAULT_TOKEN` | `record-space.yml` — Modal media-vault Bearer 토큰(Modal Secret `space-transcriber-auth` 의 `SPACE_TRANSCRIBER_API_TOKEN` 과 같은 값). 비공개 보관함 `spaces/<멤버>/<날짜>/` 업로드에만 씀 |
 
 ### 테스트
 

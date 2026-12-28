@@ -15,19 +15,25 @@ GitHub Actions `.github/workflows/record-space.yml` (workflow_dispatch) 에서 �
   DISCORD_BOT_TOKEN / DISCORD_USER_ID  시작·완료·실패 DM
   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP
   (X 스페이스 녹음은 tabilove.0907.bboong@gmail.com 드라이브에만 올린다 — 예비 토큰이 없으면 명확한 오류로 멈춘다)
+  MEDIA_VAULT_TOKEN              Modal media-vault Bearer 토큰 (GitHub Secret — 없으면 Modal 업로드만 건너뛴다)
+  MEDIA_VAULT_URL                Modal media-vault 주소 덮어쓰기 (선택, 기본값은 아래 MODAL_VAULT_URL)
 
 동작
   1. X 내부 GraphQL `AudioSpaceById` 로 메타(제목·상태·media_key)를 읽는다.
      (cjmaxik/twspace-dl 과 같은 흐름 — 실패하면 yt-dlp 폴백)
   2. `live_video_stream/status/<media_key>` 로 라이브 HLS 스트림 주소를 찾는다.
   3. ffmpeg 로 스페이스가 끝날 때까지(또는 안전 상한까지) 오디오를 `.m4a` 로 녹음한다.
-  4. 구글 드라이브에 올리고 디스코드로 시작·완료·실패를 알린다.
+  4. 구글 드라이브(`X 스페이스 / 멤버 / YYYY-MM-DD`)에 올리고, 이어서 Modal media-vault
+     (`spaces/{멤버}/{YYYY-MM-DD}/{파일명}`)에도 올린다. 둘은 서로 독립이라 한쪽이 실패해도
+     다른 쪽 저장은 그대로 마친다(둘 다 실패해야 실패로 처리).
+  5. 디스코드로 시작·완료·실패를 알린다.
 
 쿠키는 0600 권한의 임시 Netscape cookies.txt 로만 쓰고 finally 에서 바로 지운다.
 """
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -36,7 +42,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import cut
@@ -56,6 +64,12 @@ DRIVE_ROOT_FOLDER = "X 스페이스"
 DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/{folder_id}"
 # X 스페이스 녹음 전용 드라이브 — GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP 이 이 계정이어야 한다.
 SPACE_DRIVE_EMAIL = "tabilove.0907.bboong@gmail.com"
+# Modal media-vault (비공개 보관함) — MEDIA_VAULT_TOKEN 이 있을 때만 업로드한다.
+MODAL_VAULT_URL = "https://tabilove-0907-bboong--media-vault-api.us-east.modal.run"
+MODAL_VAULT_ROOT = "spaces"
+MODAL_VAULT_MAX_SEGMENT_BYTES = 200  # media-vault 의 경로 조각(파일명·폴더명) 한도
+MODAL_VAULT_MIN_TIMEOUT = 120
+MODAL_VAULT_MAX_TIMEOUT = 1800
 DEFAULT_TIMEOUT_MINUTES = 345
 MAX_TIMEOUT_MINUTES = 345
 MIN_TIMEOUT_MINUTES = 1
@@ -780,6 +794,135 @@ def upload_to_drive(
     }
 
 
+def _vault_segment(value, max_bytes=MODAL_VAULT_MAX_SEGMENT_BYTES):
+    """media-vault 가 받아 주는 경로 조각(파일명·폴더명)으로 다듬는다.
+
+    media-vault 는 `/ \\ < > : " | ? *`, 제어·포맷 문자(Cc·Cf·Cs·Zl·Zp), `.`/`..` 조각,
+    앞이 `.` 인 이름, 200바이트 넘는 조각을 400 으로 거부한다.
+    """
+    text = str(value or "")
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp"))
+    text = re.sub(r'[/\\<>:"|?*]+', " ", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\.{2,}", ".", text)
+    text = text.strip(" .")
+    raw = text.encode("utf-8")
+    if len(raw) > max_bytes:
+        text = raw[:max_bytes].decode("utf-8", "ignore").strip(" .")
+    return text
+
+
+def build_vault_folder(member_label, date_str):
+    """media-vault 업로드 폴더 — `spaces/{멤버}/{YYYY-MM-DD}` (드라이브와 같은 멤버·날짜)."""
+    member = _vault_segment(cut.member_folder_name(member_label) or "스페이스") or "스페이스"
+    date_part = _vault_segment(date_str) or datetime.now(KST).strftime("%Y-%m-%d")
+    return f"{MODAL_VAULT_ROOT}/{member}/{date_part}"
+
+
+def build_vault_filename(member_label, date_str, title, space_id):
+    """media-vault 파일명 — 드라이브 파일명과 같게 만들되 200바이트 한도에 맞춰 줄인다."""
+    member_part = _vault_segment(safe_name(member_label, 60)) or f"스페이스_{space_id}"
+    title_part = _vault_segment(safe_name(title, MAX_TITLE_LEN))
+    parts = [member_part, _vault_segment(date_str)]
+    parts.append(title_part or f"스페이스 {space_id}")
+    base = " ".join(p for p in parts if p)
+    suffix = ".m4a"
+    budget = MODAL_VAULT_MAX_SEGMENT_BYTES - len(suffix.encode("utf-8"))
+    raw = base.encode("utf-8")
+    if len(raw) > budget:
+        base = raw[:budget].decode("utf-8", "ignore").strip(" .")
+    if not base:
+        base = f"스페이스_{space_id}"
+    return base + suffix
+
+
+def _multipart_body(boundary, fields, file_field, file_name, file_bytes, content_type="audio/mp4"):
+    chunks = []
+    marker = f"--{boundary}\r\n".encode("utf-8")
+    for name, value in fields.items():
+        chunks.append(marker)
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(value).encode("utf-8"))
+        chunks.append(b"\r\n")
+    chunks.append(marker)
+    chunks.append(
+        (
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{file_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks)
+
+
+def upload_to_modal_vault(
+    env_obj,
+    file_path,
+    member_label,
+    date_str,
+    space_id="",
+    http=cut.http_request,
+    filename=None,
+    title="",
+    timeout=None,
+):
+    """녹음한 m4a 를 Modal media-vault 의 `spaces/{멤버}/{YYYY-MM-DD}/{파일명}` 에 올린다.
+
+    MEDIA_VAULT_TOKEN 이 없으면 아무 요청도 하지 않고 skipped 로 돌려준다(드라이브만 저장).
+    실패하면 SpaceError 를 던지고, 부르는 쪽(run)이 잡아서 드라이브 저장을 막지 않는다.
+    """
+    token = str(env_obj.get("MEDIA_VAULT_TOKEN") or "").strip()
+    if not token:
+        return {"skipped": True, "reason": "MEDIA_VAULT_TOKEN 없음"}
+    base = str(env_obj.get("MEDIA_VAULT_URL") or "").strip().rstrip("/") or MODAL_VAULT_URL
+    folder = build_vault_folder(member_label, date_str)
+    vault_name = _vault_segment(filename) if filename else ""
+    if not vault_name or not vault_name.lower().endswith(".m4a"):
+        vault_name = build_vault_filename(member_label, date_str, title, space_id)
+    try:
+        with open(file_path, "rb") as fh:
+            payload = fh.read()
+    except OSError as exc:
+        raise SpaceError(f"media-vault 업로드할 파일을 읽지 못했어요: {type(exc).__name__}") from exc
+    size = len(payload)
+    local_sha = hashlib.sha256(payload).hexdigest()
+    boundary = "----xspace" + uuid.uuid4().hex
+    # 업로드 파일 파트의 filename 은 ASCII 로 고정한다(진짜 이름은 filename 필드로 전달).
+    body = _multipart_body(boundary, {"folder": folder, "filename": vault_name}, "file", "audio.m4a", payload)
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Accept": "application/json",
+    }
+    if timeout is None:
+        timeout = max(MODAL_VAULT_MIN_TIMEOUT, min(MODAL_VAULT_MAX_TIMEOUT, 60 + size // (512 * 1024)))
+    status, resp_body, _ = http(f"{base}/upload", method="POST", headers=headers, data=body, timeout=timeout)
+    parsed = cut.parse_json(resp_body)
+    if status != 200 or not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        detail = ""
+        if isinstance(parsed, dict):
+            detail = str(parsed.get("detail") or parsed.get("message") or "")
+        raise SpaceError(f"media-vault 업로드 실패 (HTTP {status})" + (f" — {detail[:200]}" if detail else ""))
+    remote_path = str(parsed.get("path") or f"{folder}/{vault_name}")
+    remote_sha = str(parsed.get("sha256") or "")
+    remote_size = parsed.get("size")
+    try:
+        remote_size_int = int(remote_size)
+    except (TypeError, ValueError):
+        remote_size_int = -1
+    return {
+        "skipped": False,
+        "path": remote_path,
+        "name": str(parsed.get("name") or vault_name),
+        "folder": folder,
+        "size": size,
+        "sha256": remote_sha,
+        "verified": (remote_sha == local_sha and remote_size_int == size),
+    }
+
+
 def build_start_payload(meta, member_label):
     title = str(meta.get("title") or "").strip()
     url = str(meta.get("url") or "")
@@ -816,8 +959,14 @@ def build_done_payload(info):
     lines.append("")
     if info.get("file_link"):
         lines.append(f"• [{info['file']}]({info['file_link']})")
-    else:
+    elif not info.get("drive_error"):
         lines.append(f"• {info['file']}")
+    if info.get("drive_error"):
+        lines.append(f"⚠️ 드라이브 업로드 실패 · {str(info['drive_error'])[:200]}")
+    if info.get("modal_path"):
+        lines.append(f"• media-vault · `{info['modal_path']}`")
+    elif info.get("modal_error"):
+        lines.append(f"⚠️ media-vault 업로드 실패 · {str(info['modal_error'])[:200]}")
     meta_line = []
     if info.get("duration"):
         meta_line.append(cut.fmt_ts(int(info["duration"])))
@@ -979,20 +1128,48 @@ def run(
         hit_limit = duration >= max(1, timeout_seconds - 5)
         log(f"녹음 완료 · {filename} · {cut.fmt_ts(int(round(duration)))} · {fmt_size(size)}" + (" (최대 시간 도달)" if hit_limit else ""))
 
-        up = upload_to_drive(
-            env_obj,
-            out_path,
-            filename,
-            member_label,
-            date_str,
-            size,
-            http=http,
-            token_getter=token_getter,
-            quota_getter=quota_getter,
-        )
-        uploaded = up["uploaded"]
-        log(f"드라이브 업로드 완료 · {up['account']['email']} · {uploaded['webViewLink']}")
+        drive_up = None
+        drive_error = ""
+        try:
+            drive_up = upload_to_drive(
+                env_obj,
+                out_path,
+                filename,
+                member_label,
+                date_str,
+                size,
+                http=http,
+                token_getter=token_getter,
+                quota_getter=quota_getter,
+            )
+            log(f"드라이브 업로드 완료 · {drive_up['account']['email']} · {drive_up['uploaded']['webViewLink']}")
+        except (cut.CutError, SpaceError) as e:
+            # 드라이브가 실패해도 아래 media-vault 업로드는 그대로 시도한다.
+            drive_error = str(e)
+            log(f"드라이브 업로드 실패 — {drive_error}")
 
+        modal_up = None
+        modal_error = ""
+        try:
+            modal_out = upload_to_modal_vault(env_obj, out_path, member_label, date_str, space_id=space_id, title=title, http=http)
+            if modal_out.get("skipped"):
+                log(f"media-vault 업로드 건너뜀 — {modal_out.get('reason') or '토큰 없음'}")
+            else:
+                modal_up = modal_out
+                log(
+                    f"media-vault 업로드 완료 · {modal_up['path']} · {fmt_size(modal_up['size'])}"
+                    + (" · 바이트 확인" if modal_up.get("verified") else " · 바이트 불일치")
+                )
+        except Exception as e:  # noqa: BLE001 — media-vault 실패가 드라이브 저장·DM 을 막지 않는다
+            modal_error = str(e) or type(e).__name__
+            log(f"media-vault 업로드 실패 — {modal_error}")
+
+        if drive_up is None and modal_up is None:
+            if drive_error:
+                raise cut.CutError(drive_error)
+            raise SpaceError(f"저장소 업로드 실패 — {modal_error or '이유 없음'}")
+
+        uploaded = drive_up["uploaded"] if drive_up else {}
         result = {
             "ok": True,
             "dry_run": False,
@@ -1006,10 +1183,14 @@ def run(
             "duration": int(round(duration)),
             "hit_limit": hit_limit,
             "mode": mode,
-            "drive_email": up["account"]["email"],
-            "file_link": uploaded["webViewLink"],
-            "folder_link": up["folder_link"],
-            "folder": f"{DRIVE_ROOT_FOLDER} / {up['member_folder']} / {date_str}",
+            "drive_email": drive_up["account"]["email"] if drive_up else "",
+            "file_link": uploaded.get("webViewLink", ""),
+            "folder_link": drive_up["folder_link"] if drive_up else "",
+            "folder": f"{DRIVE_ROOT_FOLDER} / {drive_up['member_folder']} / {date_str}" if drive_up else "",
+            "drive_error": drive_error,
+            "modal_path": modal_up["path"] if modal_up else "",
+            "modal_verified": bool(modal_up and modal_up.get("verified")),
+            "modal_error": modal_error,
             "dm_sent": False,
         }
         if bot_token and user_id:
