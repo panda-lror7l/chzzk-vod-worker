@@ -1,0 +1,18 @@
+{
+  "id": "tabilove0907/chzzk-highlight-transcriber-t4x2",
+  "title": "Chzzk Highlight Transcriber (T4x2)",
+  "code_file": "chzzk_highlight_transcriber.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "docker_image": "",
+  "machine_shape": "NvidiaTeslaT4"
+}

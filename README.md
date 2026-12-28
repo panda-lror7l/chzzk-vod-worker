@@ -9,6 +9,7 @@
 - **`cut.yml`** — 다시보기에서 **마지막 10분**과 클립을 1080p(가능한 최고 화질) `.mp4` 로 잘라 구글 드라이브에 올리고 디스코드 DM으로 파일명·링크·구간을 보냅니다. 같은 구간의 **리플레이 채팅**도 함께 내려받아 같은 멤버·날짜 폴더에 `<영상 파일명>_채팅.txt` 로 저장합니다. 개인 봇의 `/방종녹화` 와 클립 채널 이름 입력(직전 120초 자동 컷 · 이름+숫자 앞뒤 반반 자동 컷)이 부릅니다.
 - **`save-video.yml`** — X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질 `.mp4` 로 내려받아 구글 드라이브 최상단의 플랫폼별 폴더(기본 `X` / `치지직 클립` / `YouTube` / `Instagram`)에 올리고 디스코드 DM으로 플랫폼·파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
 - **`record-space.yml`** — X 스페이스의 라이브 오디오를 실시간으로 녹음해 `.m4a` 로 `tabilove.0907.bboong@gmail.com` 구글 드라이브의 `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올리고, 시작·완료·실패를 디스코드 DM으로 알립니다. 개인 봇의 `/스페이스감시` 와 Bot-Hosting 실시간 감시기, 영상저장 채널의 `x.com/i/spaces/...` 링크가 부릅니다.
+- **`kaggle-highlight.yml`** — Kaggle 비공개 노트북(`tabilove0907/chzzk-highlight-transcriber-t4x2`, GPU T4 x2)을 `kaggle kernels push` 로 깨워 다시보기 한 구간을 전사·요약하고, 결과 5종(`summary.md` · `highlights.json` · `transcript.srt` · `transcript.json` · `chapters.json`)을 Modal media-vault 의 `transcripts/Chzzk/<채널>/<날짜>/` 에 올립니다.
 - **`compress-old-clips.yml`** — 매일 **04:00 KST** (`cron '0 19 * * *'`) 에 3일(기본 72시간) 이상 지난 치지직 클립을 찾아 재인코딩해 용량을 줄입니다 (아래 참고).
 - **`collect-x-clips.yml`** — 매일 **07:00 KST** (`cron '0 22 * * *'`) 에 멤버별 X 클립 해시태그를 검색해 클립 메타데이터만 모으고 `x-clips-data` 브랜치의 `clips.json` 으로 저장합니다. 자동 실행은 멤버당 **최신 1페이지(`max_pages` 기본 1)** 만 보고 멤버 사이 180~190초(약 3분)·요청 사이 2.5~4.5초 쉬며, 영상 파일은 내려받지 않습니다. `x-clips` 사이트(`https://panda-lror7l.github.io/x-clips/`)가 이 파일을 읽어 보여 줍니다. Actions 탭에서 `retention_days`·`max_pages`·`members` 를 바꿔 수동 실행할 수도 있습니다.
 
@@ -111,10 +112,32 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 - **알림**: 녹음 시작(`🎙️ 스페이스 녹음 시작 · <멤버>`) · 완료(드라이브 파일·폴더 링크, media-vault 경로, 길이, 용량) · 실패(쿠키 미설정/만료, 이미 끝난 스페이스, ffmpeg 오류 등 한국어 이유)를 DM으로 보냅니다.
 - **지원 범위**: 지금 라이브 중인 스페이스만 녹음합니다. 이미 끝난 스페이스의 다시듣기(아카이브)는 지원하지 않습니다.
 
+### `kaggle-highlight.yml` 입력 — Kaggle 무료 GPU 하이라이트·전사·요약
+
+Kaggle 비공개 노트북 **`tabilove0907/chzzk-highlight-transcriber-t4x2`**(GPU T4 x2 · Internet ON)를 `kaggle kernels push` 로 깨워 치지직 다시보기 한 구간을 전사·요약하고, 결과 5종(`summary.md` · `highlights.json` · `transcript.srt` · `transcript.json` · `chapters.json`)을 Modal media-vault 의 `transcripts/Chzzk/<채널>/<YYYY-MM-DD>/` 에 올립니다. Kaggle GPU 는 계정당 주 30시간 무료입니다.
+
+| 이름 | 필수 | 설명 |
+| --- | --- | --- |
+| `vod_ids` | ✔ | 치지직 다시보기 번호 (쉼표 구분, 예: `16897093` 또는 `16897093,16897094`) |
+| `time_start` | | 정리 시작 (`HH:MM:SS` 또는 초, 비우면 처음부터) |
+| `time_end` | | 정리 끝 (`HH:MM:SS` 또는 초, 비우면 끝까지) |
+| `top_k` | | 하이라이트 개수 1~30 (기본 `15`) |
+| `upload_to_media_vault` | | 결과를 media-vault `transcripts/Chzzk/<채널>/<날짜>/` 에 올리기 (기본 `true`) |
+| `timeout_minutes` | | Kaggle 완료까지 최대 대기(분, 1~90 — 기본 `25`) |
+
+- **동작**: `scripts/dispatch_kaggle_highlight.py` 가 `kaggle/chzzk-highlight-transcriber/chzzk_highlight_transcriber.ipynb` 사본의 설정 셀 `CHZZK_OVERRIDE = {...}` 한 줄만 바꿔 임시 폴더에 쓰고 `kaggle kernels push` 합니다. 저장소의 노트북 원본·`kaggle-notebooks/` 원본은 바뀌지 않습니다.
+- **항상 Private**: `kaggle/chzzk-highlight-transcriber/kernel-metadata.json` 의 `is_private: true` · `enable_gpu: true` · `enable_internet: true` · `machine_shape: "NvidiaTeslaT4"`(GPU T4 x2)를 push 전에 검증하고, 하나라도 어긋나면 push 하지 않고 멈춥니다.
+- **대기·다운로드**: push 가 돌려준 버전(`vN`)을 고정해 25초 간격으로 `kaggle kernels status` 를 확인하고(기본 25분, 최대 90분 대기), 끝나면 `kaggle kernels output` 으로 결과를 `kaggle-output/` 에 내려받아 필수 파일 5종이 비어 있지 않은지 확인합니다. zip 만 있으면 안전하게 풀어서 찾습니다.
+- **media-vault 업로드**: `MEDIA_VAULT_TOKEN` Bearer 로 `POST /upload` — 노트북이 아니라 Actions 안에서만 토큰을 씁니다(노트북에는 media-vault 토큰을 넣지 않음). 폴더는 `transcript.json` 의 채널명·방송일로 정하고(`transcripts/Chzzk/아카네 리제/2026-12-28`), 파일마다 응답의 `sha256`·`size` 가 로컬과 같은지 확인합니다. 같은 채널·날짜에 다시 올리면 같은 이름의 파일을 덮어씁니다.
+- **요약**: 결과(입력값·Kaggle 버전/URL·대기 시간·GPU·파일 목록·media-vault 업로드 sha256 확인·남은 GPU 쿼터)를 `GITHUB_STEP_SUMMARY` 에 한국어로 적고, `kaggle-output/` 를 artifact 로 올립니다(14일 보관).
+- **로컬 미리보기**: `python3 scripts/dispatch_kaggle_highlight.py --vod-ids 16897093 --time-start 2:26:44 --time-end 2:34:42 --top-k 5 --dry-run` (push 없이 패치된 설정만 확인).
+- **노트북 훅**: 수동 실행 때는 설정 셀의 `CHZZK_OVERRIDE = {}` 가 빈 딕셔너리라 기존처럼 2번 셀 기본값(`VOD_IDS` · `TIME_START` · `TIME_END` · `TOP_K_HIGHLIGHTS`)을 그대로 쓰면 됩니다.
+
 ### 필요한 Secrets
 
 | Secret | 쓰임 |
 | --- | --- |
+| `KAGGLE_API_TOKEN` | `kaggle-highlight.yml` — Kaggle API 토큰(`tabilove0907`). `kaggle kernels push/status/output` 인증에만 씀 |
 | `GROQ_API_KEY` / `GEMINI_API_KEY` | `summarize.yml` |
 | `PANDA_BOT_TOKEN` | 디스코드 전송·진행 메시지·DM (`compress-old-clips.yml` 요약 DM 포함) |
 | `VOD_TRANSCRIPT_URL` / `VOD_TRANSCRIPT_SECRET` | `summarize.yml` 대본 저장 |
@@ -122,7 +145,7 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | 기본 드라이브(`yongjiarc@gmail.com`) OAuth refresh token |
 | `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` | `tabilove.0907.bboong@gmail.com` OAuth refresh token — `X 스페이스` 녹음 전용(다른 워크플로에서는 예비 드라이브) |
 | `X_AUTH_TOKEN` / `X_CT0` | `record-space.yml`·`collect-x-clips.yml` — X 인증 쿠키(`auth_token` · `ct0`) |
-| `MEDIA_VAULT_TOKEN` | `record-space.yml` — Modal media-vault Bearer 토큰(Modal Secret `space-transcriber-auth` 의 `SPACE_TRANSCRIBER_API_TOKEN` 과 같은 값). 비공개 보관함 `spaces/<멤버>/<날짜>/` 업로드에만 씀 |
+| `MEDIA_VAULT_TOKEN` | `record-space.yml` · `kaggle-highlight.yml` — Modal media-vault Bearer 토큰(Modal Secret `space-transcriber-auth` 의 `SPACE_TRANSCRIBER_API_TOKEN` 과 같은 값). 비공개 보관함 `spaces/<멤버>/<날짜>/` · `transcripts/Chzzk/<채널>/<날짜>/` 업로드에만 씀 |
 
 ### 테스트
 
