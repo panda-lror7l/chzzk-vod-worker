@@ -40,6 +40,11 @@ on:
         required: false
         type: string
         default: "25"
+      resume_version:
+        description: "이미 push 된 Kaggle 버전을 이어서 기다리기 (새로 push 안 함, 예: 1 — 비우면 새로 push)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -75,11 +80,13 @@ jobs:
           INPUT_TOP_K: ${{ inputs.top_k }}
           INPUT_UPLOAD: ${{ inputs.upload_to_media_vault }}
           INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          INPUT_RESUME_VERSION: ${{ inputs.resume_version }}
         run: |
           set -euo pipefail
           ARGS=(--vod-ids "$INPUT_VOD_IDS" --top-k "$INPUT_TOP_K" --timeout-minutes "$INPUT_TIMEOUT_MINUTES" --output-dir kaggle-output)
           if [ -n "$INPUT_TIME_START" ]; then ARGS+=(--time-start "$INPUT_TIME_START"); fi
           if [ -n "$INPUT_TIME_END" ]; then ARGS+=(--time-end "$INPUT_TIME_END"); fi
+          if [ -n "$INPUT_RESUME_VERSION" ]; then ARGS+=(--resume-version "$INPUT_RESUME_VERSION"); fi
           if [ "$INPUT_UPLOAD" = "true" ]; then ARGS+=(--upload-media-vault); fi
           python3 scripts/dispatch_kaggle_highlight.py "${ARGS[@]}"
 
