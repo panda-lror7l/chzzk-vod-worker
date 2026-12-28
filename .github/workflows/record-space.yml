@@ -4,8 +4,11 @@ name: record-space
 #   · X 내부 API(AudioSpaceById·live_video_stream) + ffmpeg 로 라이브 스페이스 오디오를 m4a 로 녹음한다(최대 345분).
 #   · 구글 드라이브 tabilove.0907.bboong@gmail.com 전용(X 스페이스는 이 계정에만 저장)
 #     `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올린다.
+#   · 같은 파일을 Modal media-vault(비공개) `spaces/<멤버명 or handle>/YYYY-MM-DD/` 에도 올린다.
+#     (MEDIA_VAULT_TOKEN 이 있을 때만 — 드라이브와 서로 독립이라 한쪽 실패가 다른 쪽을 막지 않는다)
 #   · 시작·완료·실패를 지용님 디스코드 DM 으로 알린다.
 #   · X_AUTH_TOKEN · X_CT0 (X 계정의 auth_token · ct0 쿠키) 가 필요하다(없으면 한국어 실패 DM).
+#   · MEDIA_VAULT_TOKEN 은 Modal Secret space-transcriber-auth 의 SPACE_TRANSCRIBER_API_TOKEN 과 같은 값.
 
 on:
   workflow_dispatch:
@@ -75,7 +78,7 @@ jobs:
           fi
           echo "$BIN" >> "$GITHUB_PATH"
           "$BIN/ffmpeg" -hide_banner -version | head -n 1
-      - name: Record X Space to Drive
+      - name: Record X Space to Drive + Media Vault
         env:
           SPACE_URL: ${{ inputs.space_url }}
           MEMBER_NAME: ${{ inputs.member }}
@@ -84,6 +87,7 @@ jobs:
           YTDLP_AUTO_INSTALL: "1"
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
+          MEDIA_VAULT_TOKEN: ${{ secrets.MEDIA_VAULT_TOKEN }}
           DISCORD_USER_ID: "940763046463291472"
           DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
