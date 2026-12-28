@@ -291,6 +291,19 @@ class StatusPollingTests(unittest.TestCase):
         quota = "resource used remaining total\nGPU 0.00h 30.00h 30.00h\n"
         self.assertIn("GPU 0.00h 30.00h 30.00h", dkh.extract_quota_text(quota))
 
+    def test_extract_gpu_lines_from_json_stream_logs(self):
+        # kaggle kernels logs 2.x 출력 (JSON 스트림) 에서도 GPU 줄을 추려야 한다
+        stream = json.dumps([
+            {"stream_name": "stderr", "time": 1.0, "data": "debugger\n"},
+            {"stream_name": "stdout", "time": 2.0, "data": "0, Tesla T4, 15360 MiB, 0 MiB\n"},
+            {"stream_name": "stdout", "time": 3.0, "data": "1, Tesla T4, 15360 MiB, 0 MiB\n"},
+            {"stream_name": "stdout", "time": 4.0, "data": "감지된 GPU: 2장 → [...]\n✅ T4 × 2 감지 — 전사 청크를 두 GPU에 나눠 병렬 처리합니다.\n"},
+        ], ensure_ascii=False)
+        lines = dkh.extract_gpu_lines(stream)
+        self.assertTrue(any("0, Tesla T4" in ln for ln in lines))
+        self.assertTrue(any("T4 × 2" in ln for ln in lines))
+        self.assertFalse(any("stream_name" in ln for ln in lines))
+
 
 class OutputMappingTests(unittest.TestCase):
     def test_locate_direct_layout(self):

@@ -373,10 +373,24 @@ def poll_kernel_status(
         sleep(min(poll_interval, max(0.0, timeout_sec - elapsed)))
 
 
+def flatten_kernel_log_text(text: str) -> str:
+    """`kaggle kernels logs` 가 돌려주는 JSON 스트림([{stream_name,time,data}, ...])을 평문으로 편다."""
+    t = str(text or "")
+    stripped = t.strip()
+    if stripped.startswith("["):
+        try:
+            items = json.loads(stripped)
+            if isinstance(items, list) and items and isinstance(items[0], dict) and "data" in items[0]:
+                return "".join(str(it.get("data") or "") for it in items if isinstance(it, dict))
+        except Exception:  # noqa: BLE001
+            pass
+    return t
+
+
 def extract_gpu_lines(log_text: str, limit: int = 4) -> list[str]:
     """노트북 로그에서 GPU 관련 줄만 추린다."""
     out: list[str] = []
-    for line in str(log_text or "").splitlines():
+    for line in flatten_kernel_log_text(log_text).splitlines():
         s = line.strip()
         if not s:
             continue
