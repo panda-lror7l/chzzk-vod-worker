@@ -1,0 +1,105 @@
+name: record-chzzk-live
+
+# 치지직 라이브 실시간 녹화 — 방송이 끝나거나 최대 시간(기본 5시간 30분)에 닿거나 워크플로를 취소할 때까지
+#   · live-detail 의 livePlaybackJson(HLS) 에서 가장 높은 화질(1080p60)을 ffmpeg -c copy 로
+#     10분 단위 MPEG-TS 조각으로 나눠 실시간 녹화한다.
+#   · 끝난 조각은 바로 mp4 로 리먹스해
+#       - Modal media-vault: clips/Chzzk/<멤버>/<YYYY-MM-DD>/<멤버> <날짜> <제목> 라이브 partNN.mp4
+#       - 구글 드라이브: 치지직 방종녹화 / <멤버> / <YYYY-MM-DD>
+#     에 올리고 로컬 조각은 지운다(러너 디스크·2GiB 업로드 한도 보호).
+#   · 워크플로를 취소(cancel)해도 `if: always()` 정리 단계가 아직 안 올라간 조각(진행 중이던 마지막 TS 포함)을
+#     마저 올리고 완료 DM 을 보낸다. 완료·실패는 지용님 디스코드 DM 으로 알린다.
+#   · GitHub Actions 작업 한도는 6시간(360분)이라 기본 최대 녹화는 330분으로 잡는다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel_id:
+        description: "치지직 채널 ID (아라하시 타비 a6c4ddb09cdb160478996007bff35296)"
+        required: true
+        type: string
+        default: "a6c4ddb09cdb160478996007bff35296"
+      member:
+        description: "멤버 이름 (폴더·파일명·DM 표시용)"
+        required: false
+        type: string
+        default: "아라하시 타비"
+      broadcast_date:
+        description: "방송 날짜 KST YYYY-MM-DD (비우면 방송 openDate 의 날짜)"
+        required: false
+        type: string
+        default: ""
+      max_minutes:
+        description: "최대 녹화 시간(분, 1~350 — 기본 330 = 5시간 30분)"
+        required: false
+        type: string
+        default: "330"
+      segment_seconds:
+        description: "조각 길이(초, 기본 600 = 10분)"
+        required: false
+        type: string
+        default: "600"
+      dry_run:
+        description: "업로드·DM 없이 녹화·리먹스만 (검증용)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: record-chzzk-live-${{ inputs.channel_id }}
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
+      - name: Record Chzzk live
+        env:
+          CHANNEL_ID: ${{ inputs.channel_id }}
+          MEMBER_NAME: ${{ inputs.member }}
+          BROADCAST_DATE: ${{ inputs.broadcast_date }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          SEGMENT_SECONDS: ${{ inputs.segment_seconds }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          RECORD_DIR: rec
+          MEDIA_VAULT_TOKEN: ${{ secrets.MEDIA_VAULT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          DISCORD_USER_ID: "940763046463291472"
+        run: python3 scripts/record_chzzk_live.py
+      - name: Finalize remaining parts
+        if: always()
+        env:
+          FINALIZE_ONLY: "1"
+          CHANNEL_ID: ${{ inputs.channel_id }}
+          MEMBER_NAME: ${{ inputs.member }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          RECORD_DIR: rec
+          MEDIA_VAULT_TOKEN: ${{ secrets.MEDIA_VAULT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          DISCORD_USER_ID: "940763046463291472"
+        run: python3 scripts/record_chzzk_live.py
+      - name: Upload state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: record-chzzk-live-${{ github.run_id }}
+          path: |
+            rec/state.json
+            rec/summary.json
+          if-no-files-found: ignore
+          retention-days: 7
