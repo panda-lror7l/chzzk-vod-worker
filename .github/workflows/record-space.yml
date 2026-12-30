@@ -7,6 +7,8 @@ name: record-space
 #   · 같은 파일을 Modal media-vault(비공개) `spaces/<멤버명 or handle>/YYYY-MM-DD/` 에도 올린다.
 #     (MEDIA_VAULT_TOKEN 이 있을 때만 — 드라이브와 서로 독립이라 한쪽 실패가 다른 쪽을 막지 않는다)
 #   · 시작·완료·실패를 지용님 디스코드 DM 으로 알린다.
+#   · 녹음·업로드가 끝나면 이어서 scripts/space_summary.py 가 전사 → 3줄 요약 → 타임스탬프 DM 을 보낸다
+#     (요약·전사가 실패해도 녹음 성공은 그대로 — continue-on-error).
 #   · X_AUTH_TOKEN · X_CT0 (X 계정의 auth_token · ct0 쿠키) 가 필요하다(없으면 한국어 실패 DM).
 #   · MEDIA_VAULT_TOKEN 은 Modal Secret space-transcriber-auth 의 SPACE_TRANSCRIBER_API_TOKEN 과 같은 값.
 
@@ -79,12 +81,14 @@ jobs:
           echo "$BIN" >> "$GITHUB_PATH"
           "$BIN/ffmpeg" -hide_banner -version | head -n 1
       - name: Record X Space to Drive + Media Vault
+        id: record
         env:
           SPACE_URL: ${{ inputs.space_url }}
           MEMBER_NAME: ${{ inputs.member }}
           DRY_RUN: ${{ inputs.dry_run }}
           TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
           YTDLP_AUTO_INSTALL: "1"
+          SPACE_RESULT_FILE: ${{ runner.temp }}/space-result.json
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
           MEDIA_VAULT_TOKEN: ${{ secrets.MEDIA_VAULT_TOKEN }}
@@ -95,5 +99,20 @@ jobs:
           GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
           GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
         run: python3 scripts/record_space.py
+      - name: Transcribe & 3-line summary DM
+        id: summary
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          SPACE_RESULT_FILE: ${{ runner.temp }}/space-result.json
+          SPACE_TRANSCRIBER_API_TOKEN: ${{ secrets.SPACE_TRANSCRIBER_API_TOKEN }}
+          MEDIA_VAULT_TOKEN: ${{ secrets.MEDIA_VAULT_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          DISCORD_USER_ID: "940763046463291472"
+          DISCORD_BOT_TOKEN: ${{ secrets.PANDA_BOT_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP }}
+        run: python3 scripts/space_summary.py
 
 
