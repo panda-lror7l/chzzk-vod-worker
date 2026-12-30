@@ -17,6 +17,7 @@ GitHub Actions `.github/workflows/record-space.yml` (workflow_dispatch) 에서 �
   (X 스페이스 녹음은 tabilove.0907.bboong@gmail.com 드라이브에만 올린다 — 예비 토큰이 없으면 명확한 오류로 멈춘다)
   MEDIA_VAULT_TOKEN              Modal media-vault Bearer 토큰 (GitHub Secret — 없으면 Modal 업로드만 건너뛴다)
   MEDIA_VAULT_URL                Modal media-vault 주소 덮어쓰기 (선택, 기본값은 아래 MODAL_VAULT_URL)
+  SPACE_RESULT_FILE / --result-file  성공 결과를 JSON 파일로 남길 경로 (요약 단계 space_summary.py 가 읽는다)
 
 동작
   1. X 내부 GraphQL `AudioSpaceById` 로 메타(제목·상태·media_key)를 읽는다.
@@ -1204,6 +1205,25 @@ def run(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def write_result_file(path, result):
+    """성공 결과를 JSON 파일로 남긴다 — 다음 단계(space_summary.py)가 읽는다."""
+    target = str(path or "").strip()
+    if not target:
+        return False
+    try:
+        parent = os.path.dirname(os.path.abspath(target))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, ensure_ascii=False)
+        os.replace(tmp, target)
+        return True
+    except OSError as e:
+        log(f"결과 파일 저장 실패 — {type(e).__name__}")
+        return False
+
+
 def _failure_label(env_obj):
     member = str(env_obj.get("MEMBER_NAME") or "").strip()
     if member:
@@ -1236,6 +1256,7 @@ def main(argv=None):
     parser.add_argument("--member", default="", help="멤버 이름 또는 @핸들")
     parser.add_argument("--dry-run", action="store_true", help="메타·쿠키·스트림 확인만")
     parser.add_argument("--timeout-minutes", default="", help="최대 녹음 시간(분, 최대 345)")
+    parser.add_argument("--result-file", default="", help="성공 결과 JSON 저장 경로")
     args = parser.parse_args(argv)
 
     env_obj = dict(os.environ)
@@ -1247,11 +1268,14 @@ def main(argv=None):
         env_obj["DRY_RUN"] = "true"
     if args.timeout_minutes:
         env_obj["TIMEOUT_MINUTES"] = str(args.timeout_minutes)
+    result_file = args.result_file or str(env_obj.get("SPACE_RESULT_FILE") or "").strip()
 
     dry_run = str(env_obj.get("DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
     try:
         out = run(env_obj=env_obj)
         log("끝: " + json.dumps(out, ensure_ascii=False))
+        if out.get("ok") and result_file:
+            write_result_file(result_file, out)
         return 0 if out.get("ok") else 1
     except (SpaceError, cut.CutError) as e:
         log("실패: " + str(e))

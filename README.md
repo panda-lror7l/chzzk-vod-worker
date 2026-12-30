@@ -8,7 +8,7 @@
   - `mode=auto`·`chat_only` 는 방송 요약을 보내고, `mode=cafe_review` 는 네이버 카페에 바로 붙여넣을 수 있는 후기 초안 `cafe_review_{videoNo}.txt` 를 파일로 첨부합니다.
 - **`cut.yml`** — 다시보기에서 **마지막 10분**과 클립을 1080p(가능한 최고 화질) `.mp4` 로 잘라 구글 드라이브에 올리고 디스코드 DM으로 파일명·링크·구간을 보냅니다. 같은 구간의 **리플레이 채팅**도 함께 내려받아 같은 멤버·날짜 폴더에 `<영상 파일명>_채팅.txt` 로 저장합니다. 개인 봇의 `/방종녹화` 와 클립 채널 이름 입력(직전 120초 자동 컷 · 이름+숫자 앞뒤 반반 자동 컷)이 부릅니다.
 - **`save-video.yml`** — X(트위터)·치지직 클립·유튜브·인스타그램 영상을 최고 화질 `.mp4` 로 내려받아 구글 드라이브 최상단의 플랫폼별 폴더(기본 `X` / `치지직 클립` / `YouTube` / `Instagram`)에 올리고 디스코드 DM으로 플랫폼·파일명·화질·용량·링크를 보냅니다. 개인 봇의 `/영상저장` 이 부릅니다.
-- **`record-space.yml`** — X 스페이스의 라이브 오디오를 실시간으로 녹음해 `.m4a` 로 `tabilove.0907.bboong@gmail.com` 구글 드라이브의 `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올리고, 시작·완료·실패를 디스코드 DM으로 알립니다. 개인 봇의 `/스페이스감시` 와 Bot-Hosting 실시간 감시기, 영상저장 채널의 `x.com/i/spaces/...` 링크가 부릅니다.
+- **`record-space.yml`** — X 스페이스의 라이브 오디오를 실시간으로 녹음해 `.m4a` 로 `tabilove.0907.bboong@gmail.com` 구글 드라이브의 `X 스페이스 / <멤버명 or handle> / YYYY-MM-DD` 폴더에 올리고, 시작·완료·실패를 디스코드 DM으로 알립니다. 이어서 전사한 뒤 핵심 3줄과 타임스탬프를 개인 DM으로 한 번 더 보내고 전사본을 media-vault `transcripts/Spaces/<멤버>/<날짜>/` 에 보관합니다. 개인 봇의 `/스페이스감시` 와 Bot-Hosting 실시간 감시기, 영상저장 채널의 `x.com/i/spaces/...` 링크가 부릅니다.
 - **`kaggle-highlight.yml`** — Kaggle 비공개 노트북(`tabilove0907/chzzk-highlight-transcriber-t4x2`, GPU T4 x2)을 `kaggle kernels push` 로 깨워 다시보기 한 구간을 전사·요약하고, 결과 5종(`summary.md` · `highlights.json` · `transcript.srt` · `transcript.json` · `chapters.json`)을 Modal media-vault 의 `transcripts/Chzzk/<채널>/<날짜>/` 에 올립니다.
 - **`compress-old-clips.yml`** — 매일 **04:00 KST** (`cron '0 19 * * *'`) 에 3일(기본 72시간) 이상 지난 치지직 클립을 찾아 재인코딩해 용량을 줄입니다 (아래 참고).
 - **`collect-x-clips.yml`** — 매일 **07:00 KST** (`cron '0 22 * * *'`) 에 멤버별 X 클립 해시태그를 검색해 클립 메타데이터만 모으고 `x-clips-data` 브랜치의 `clips.json` 으로 저장합니다. 자동 실행은 멤버당 **최신 1페이지(`max_pages` 기본 1)** 만 보고 멤버 사이 180~190초(약 3분)·요청 사이 2.5~4.5초 쉬며, 영상 파일은 내려받지 않습니다. `x-clips` 사이트(`https://panda-lror7l.github.io/x-clips/`)가 이 파일을 읽어 보여 줍니다. Actions 탭에서 `retention_days`·`max_pages`·`members` 를 바꿔 수동 실행할 수도 있습니다.
@@ -110,6 +110,12 @@ Actions 탭에서 수동으로 실행(workflow_dispatch)할 수도 있습니다.
 - **드라이브**: `X 스페이스` 아래 멤버명(또는 호스트 핸들) 폴더 → KST `YYYY-MM-DD` 폴더에 올립니다. X 스페이스 녹음은 **`tabilove.0907.bboong@gmail.com` 계정 전용**이라 `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` 만 사용합니다(다른 계정의 드라이브로 넘기지 않고, 토큰이 없거나 다른 계정이거나 용량이 부족하면 명확한 실패 DM 으로 멈춥니다).
 - **Modal media-vault(비공개 보관함)**: 드라이브 업로드와 별개로 같은 `.m4a` 를 `https://tabilove-0907-bboong--media-vault-api.us-east.modal.run` 의 `spaces/<멤버>/<YYYY-MM-DD>/<파일명>` 에도 올립니다(`MEDIA_VAULT_TOKEN` Bearer). media-vault 는 경로 조각을 200바이트로 제한해 파일명이 길면 그 한도에 맞게 줄이고, 업로드 응답의 `sha256`·`size` 로 바이트를 확인합니다. 드라이브와 media-vault 는 서로 독립이라 한쪽이 실패해도 다른 쪽 저장은 그대로 진행하고 완료 DM 에 어느 쪽이 실패했는지 적습니다(둘 다 실패해야 실패). `MEDIA_VAULT_TOKEN` 이 없으면 media-vault 업로드만 건너뜁니다.
 - **알림**: 녹음 시작(`🎙️ 스페이스 녹음 시작 · <멤버>`) · 완료(드라이브 파일·폴더 링크, media-vault 경로, 길이, 용량) · 실패(쿠키 미설정/만료, 이미 끝난 스페이스, ffmpeg 오류 등 한국어 이유)를 DM으로 보냅니다.
+- **전사·3줄 요약 DM (`scripts/space_summary.py`)**: 녹음·업로드가 끝나면 같은 작업에서 이어서 돌며, `record_space.py` 가 남긴 결과 JSON(`SPACE_RESULT_FILE`)을 읽습니다.
+  - 오디오는 media-vault `/stream`(없으면 드라이브 파일)에서 받아 Modal `space-transcriber`(`faster-whisper large-v3-turbo`, T4)로 전사합니다. 150MB 를 넘으면 `ffmpeg` 로 모노 저비트레이트 AAC 로 줄여 보내고, 일시 오류(429·5xx·네트워크)는 최대 3번 재시도합니다.
+  - 결과 3종(`summary.md` · `transcript.json` · `transcript.srt`)을 media-vault `transcripts/Spaces/<멤버>/<YYYY-MM-DD>/` 에 올려 `sha256`·`size` 를 확인합니다.
+  - `GROQ_API_KEY` 가 있으면 Groq 로 핵심 3줄 + 바로 듣기 좋은 구간 2~3개(타임스탬프)를 요약하고, 키가 없거나 실패하면 시작·중반·후반 대표 구간과 키워드로 규칙 기반 요약을 만듭니다.
+  - 지용님 개인 디스코드 DM 한 통(`📝 스페이스 3줄 요약 · <멤버>`)으로만 핵심 3줄·타임스탬프·드라이브/media-vault/전사본 경로를 보냅니다. 제목에 `(녹음X)` 같은 비공개 표시가 있으면 비공개 안내 1줄을 덧붙입니다.
+  - `SPACE_TRANSCRIBER_API_TOKEN` · `MEDIA_VAULT_TOKEN` 이 없으면 조용히 건너뛰고, 전사·요약이 실패해도 녹음·업로드 성공과 기존 완료 DM 은 그대로 유지됩니다(`continue-on-error: true`).
 - **지원 범위**: 지금 라이브 중인 스페이스만 녹음합니다. 이미 끝난 스페이스의 다시듣기(아카이브)는 지원하지 않습니다.
 
 ### `kaggle-highlight.yml` 입력 — Kaggle 무료 GPU 하이라이트·전사·요약
@@ -139,14 +145,15 @@ Kaggle 비공개 노트북 **`tabilove0907/chzzk-highlight-transcriber-t4x2`**(G
 | Secret | 쓰임 |
 | --- | --- |
 | `KAGGLE_API_TOKEN` | `kaggle-highlight.yml` — Kaggle API 토큰(`tabilove0907`). `kaggle kernels push/status/output` 인증에만 씀 |
-| `GROQ_API_KEY` / `GEMINI_API_KEY` | `summarize.yml` |
+| `GROQ_API_KEY` / `GEMINI_API_KEY` | `summarize.yml` · `record-space.yml`(스페이스 3줄 요약 — 없으면 규칙 기반 요약) |
 | `PANDA_BOT_TOKEN` | 디스코드 전송·진행 메시지·DM (`compress-old-clips.yml` 요약 DM 포함) |
 | `VOD_TRANSCRIPT_URL` / `VOD_TRANSCRIPT_SECRET` | `summarize.yml` 대본 저장 |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 데스크톱 OAuth 클라이언트 `s10-drive-sync` |
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | 기본 드라이브(`yongjiarc@gmail.com`) OAuth refresh token |
 | `GOOGLE_DRIVE_REFRESH_TOKEN_BACKUP` | `tabilove.0907.bboong@gmail.com` OAuth refresh token — `X 스페이스` 녹음 전용(다른 워크플로에서는 예비 드라이브) |
 | `X_AUTH_TOKEN` / `X_CT0` | `record-space.yml`·`collect-x-clips.yml` — X 인증 쿠키(`auth_token` · `ct0`) |
-| `MEDIA_VAULT_TOKEN` | `record-space.yml` · `kaggle-highlight.yml` — Modal media-vault Bearer 토큰(Modal Secret `space-transcriber-auth` 의 `SPACE_TRANSCRIBER_API_TOKEN` 과 같은 값). 비공개 보관함 `spaces/<멤버>/<날짜>/` · `transcripts/Chzzk/<채널>/<날짜>/` 업로드에만 씀 |
+| `MEDIA_VAULT_TOKEN` | `record-space.yml` · `kaggle-highlight.yml` — Modal media-vault Bearer 토큰(Modal Secret `space-transcriber-auth` 의 `SPACE_TRANSCRIBER_API_TOKEN` 과 같은 값). 비공개 보관함 `spaces/<멤버>/<날짜>/` · `transcripts/Chzzk/<채널>/<날짜>/` · `transcripts/Spaces/<멤버>/<날짜>/` 업로드에만 씀 |
+| `SPACE_TRANSCRIBER_API_TOKEN` | `record-space.yml` — Modal `space-transcriber` Bearer 토큰(선택). 비어 있으면 같은 값인 `MEDIA_VAULT_TOKEN` 을 씀 |
 
 ### 테스트
 
